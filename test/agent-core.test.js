@@ -9,7 +9,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
-import { runAgent, probeModelCapability, AGENT_CORE_VERSION } from '../agent-core/index.js';
+import { runAgent, probeModelCapability, AGENT_CORE_VERSION, mergeTodoList, isPlausibleRoute } from '../agent-core/index.js';
 
 const WORKER_OLD = `export default {
   async fetch(request) {
@@ -123,7 +123,7 @@ function collect() {
 }
 
 test('导出契约版本', () => {
-  assert.equal(AGENT_CORE_VERSION, '1.0.0');
+  assert.equal(AGENT_CORE_VERSION, '1.1.0');
 });
 
 test('原生 tool calling 完整链：规划→读文件→改多文件→测试先失败→自修复→预览→验收→diff', async (t) => {
@@ -320,7 +320,7 @@ test('暂停/插话/继续与取消指令', async (t) => {
         { id: 'c2', type: 'steer', text: '请把标题改成绿色' },
       ];
     }
-    if (pollCount === 2) return [{ id: 'c3', type: 'resume' }];
+    if (pollCount === 2) return [{ id: 'c2', type: 'steer', text: '请把标题改成绿色' }, { id: 'c3', type: 'resume' }]; // c2 重发（delivered 未 ack）应去重
     return [];
   };
   const result = await runAgent(baseTask(model.baseUrl), {
@@ -330,6 +330,10 @@ test('暂停/插话/继续与取消指令', async (t) => {
   assert.match(result.code, /绿色标题/);
   const types = events.map((e) => e.type);
   assert.ok(types.includes('pause') && types.includes('resume') && types.includes('steer'));
+  // 重发去重：steer 只采纳一次，重发只回 command_ack；事件顶层带 commandId/usage
+  assert.equal(events.filter((e) => e.type === 'steer').length, 1);
+  assert.ok(events.some((e) => e.type === 'command_ack' && e.commandId === 'c2'));
+  assert.ok(events.some((e) => e.type === 'steer' && e.commandId === 'c2' && e.usage));
   // 插话在首次模型调用前已注入
   assert.match(JSON.stringify(model.requests[0].messages), /用户插话.*绿色/);
 
@@ -595,4 +599,19 @@ test('Responses 接口原生 function calling', async (t) => {
   assert.equal(result.ok, true, result.reply);
   assert.equal(result.protocol, 'native');
   assert.match(result.code, /hello-v2/);
+});
+
+
+test('mergeTodoList 单项更新保留完整清单；假路由过滤', () => {
+  const full = [
+    { id: 'todo-1', title: '建页面', status: 'done' },
+    { id: 'todo-2', title: '写 API', status: 'doing' },
+    { id: 'todo-3', title: '验收', status: 'pending' },
+  ];
+  const merged = mergeTodoList(full, [{ title: '写 API', status: 'done' }]);
+  assert.equal(merged.length, 3);
+  assert.equal(merged[1].status, 'done');
+  assert.equal(isPlausibleRoute('/title/done/createdAt'), false);
+  assert.equal(isPlausibleRoute('/api/'), false);
+  assert.equal(isPlausibleRoute('/api/todos'), true);
 });

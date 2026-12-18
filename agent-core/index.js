@@ -24,7 +24,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 
-export const AGENT_CORE_VERSION = '1.0.0';
+export const AGENT_CORE_VERSION = '1.1.0';
 
 const IGNORE_DIRS = new Set(['.git', 'node_modules', '.agent-home', '.wrangler']);
 const MAX_SNAPSHOT_FILE = 256 * 1024;
@@ -33,7 +33,7 @@ const MAX_CHANGED_TOTAL = 1024 * 1024;
 const MAX_RESULT_FILES_TOTAL = 2 * 1024 * 1024;
 const MAX_DIFF_CHARS = 100 * 1024;
 const MAX_TOOL_RESULT_CHARS = 8000;
-const DEFAULT_BUDGET = { maxSteps: 40, maxMs: 30 * 60 * 1000, maxTokens: 0 }; // maxTokens 0 = 不限（可配）
+const DEFAULT_BUDGET = { maxSteps: 40, maxMs: 30 * 60 * 1000, maxTokens: 250000 }; // 默认 token 上限 25 万；task.budget.maxTokens 显式 0/null = 不限
 const ENTRY_CANDIDATES = ['src/index.js', 'src/index.ts', 'index.js', '_worker.js', 'worker.js', 'src/worker.js'];
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -518,6 +518,31 @@ function normalizeTodoStatus(s) {
   return 'pending';
 }
 
+/** todo 合并：单项/子集更新不覆盖完整清单；多项新清单才整体替换（按 title 保留旧 id） */
+export function mergeTodoList(existing, incoming) {
+  const cur = Array.isArray(existing) ? existing : [];
+  const inc = (Array.isArray(incoming) ? incoming : []).filter((t) => t && String(t.title || '').trim());
+  if (!inc.length) return cur;
+  if (!cur.length) return inc;
+  const curTitles = new Set(cur.map((t) => t.title));
+  const isSubset = inc.every((t) => curTitles.has(String(t.title).trim()));
+  if (inc.length === 1 || isSubset) {
+    const out = cur.map((t) => ({ ...t }));
+    for (const item of inc) {
+      const title = String(item.title).trim();
+      const found = out.find((t) => t.title === title || (item.id && t.id === String(item.id)));
+      if (found) { if (item.status) found.status = normalizeTodoStatus(item.status); }
+      else out.push({ id: String(item.id || `todo-${out.length + 1}`), title: title.slice(0, 200), status: normalizeTodoStatus(item.status) });
+    }
+    return out.slice(0, 30);
+  }
+  return inc.slice(0, 30).map((t, i) => {
+    const title = String(t.title).trim();
+    const old = cur.find((c) => c.title === title);
+    return { id: String(t.id || (old && old.id) || `todo-${i + 1}`), title: title.slice(0, 200), status: normalizeTodoStatus(t.status) };
+  });
+}
+
 function createTools(state) {
   const ws = state.workspaceDir;
 
@@ -787,11 +812,12 @@ function createTools(state) {
 
     async update_todo(args) {
       if (Array.isArray(args.todos) && args.todos.length) {
-        state.todos = args.todos.slice(0, 30).map((t, i) => ({
-          id: String(t.id || `todo-${i + 1}`),
+        // 合并而非覆盖：模型只传单项更新时保留完整清单
+        state.todos = mergeTodoList(state.todos, args.todos.map((t, i) => ({
+          id: t.id ? String(t.id) : undefined,
           title: String(t.title || `任务 ${i + 1}`).slice(0, 200),
           status: normalizeTodoStatus(t.status),
-        }));
+        })));
       } else if (args.title) {
         const title = String(args.title);
         const existing = state.todos.find((t) => t.title === title || t.id === String(args.id || ''));
@@ -878,13 +904,24 @@ async function findEntryPath(state) {
 
 /* ---------------- 验收 ---------------- */
 
+const ROUTE_FIELD_SEGMENTS = new Set(['id','title','name','done','status','createdat','updatedat','text','content','value','count','total','time','date','type','data','result','error']);
+export function isPlausibleRoute(p) {
+  const route = String(p || '').trim();
+  if (route === '/') return true;
+  if (!route.startsWith('/') || route.startsWith('//') || route.length > 60) return false;
+  if (route.endsWith('/') || /[\s:'"`<>\\]/.test(route)) return false;
+  const segments = route.slice(1).split('/').filter(Boolean);
+  if (!segments.length) return false;
+  if (segments.every((seg) => ROUTE_FIELD_SEGMENTS.has(seg.toLowerCase()))) return false;
+  return segments.every((seg) => /^[A-Za-z0-9._~-]+$/.test(seg));
+}
 function extractRoutes(code) {
   const routes = new Set(['/']);
   const re = /pathname\s*(?:===|==)\s*['"`]([^'"`]+)['"`]|pathname\.startsWith\s*\(\s*['"`]([^'"`]+)['"`]/g;
   let m;
   while ((m = re.exec(String(code || ''))) !== null) {
     const p = m[1] || m[2];
-    if (p && p.startsWith('/') && p.length <= 60 && !p.includes(':')) routes.add(p);
+    if (isPlausibleRoute(p)) routes.add(p);
     if (routes.size >= 8) break;
   }
   return [...routes];
@@ -1625,26 +1662,30 @@ async function buildDiff(state) {
 async function processCommands(state, commands) {
   for (const cmd of commands || []) {
     if (!cmd || typeof cmd !== 'object') continue;
+    // 重发去重：已采纳指令再次下发时只重发 ack，不重复执行（steer 不重复注入）
+    if (cmd.id && state.processedCommandIds && state.processedCommandIds.has(cmd.id)) {
+      await state.emit('command_ack', `指令已采纳（${cmd.type}）`, { commandId: cmd.id, commandType: cmd.type, duplicate: true });
+      continue;
+    }
+    if (cmd.id && state.processedCommandIds) state.processedCommandIds.add(cmd.id);
     switch (cmd.type) {
       case 'pause':
-        if (!state.paused) {
-          state.paused = true;
-          await state.emit('pause', '用户暂停任务', { commandId: cmd.id });
-        }
+        state.paused = true;
+        await state.emit('pause', '用户暂停任务（指令已采纳）', { commandId: cmd.id });
         break;
       case 'resume':
-        if (state.paused) {
-          state.paused = false;
-          await state.emit('resume', '用户继续任务', { commandId: cmd.id });
-        }
+        state.paused = false;
+        await state.emit('resume', '用户继续任务（指令已采纳）', { commandId: cmd.id });
         break;
       case 'cancel':
-        await state.emit('cancel', '用户取消任务', { commandId: cmd.id });
+        await state.emit('cancel', '用户取消任务（指令已采纳）', { commandId: cmd.id });
         throw new StopRun('cancelled', '用户取消了任务');
       case 'steer':
         if (cmd.text) {
           state.history.push({ role: 'user', content: `[用户插话] ${String(cmd.text)}` });
-          await state.emit('steer', `用户插话：${truncateMiddle(String(cmd.text), 120)}`, { commandId: cmd.id });
+          await state.emit('steer', `指导已采纳：${truncateMiddle(String(cmd.text), 120)}`, { commandId: cmd.id });
+        } else {
+          await state.emit('command_ack', '指令已采纳（steer）', { commandId: cmd.id, commandType: 'steer' });
         }
         break;
       case 'answer':
@@ -1797,7 +1838,7 @@ export async function runAgent(task, deps = {}) {
   const budget = {
     maxSteps: Number(task.budget?.maxSteps) > 0 ? Number(task.budget.maxSteps) : DEFAULT_BUDGET.maxSteps,
     maxMs: Number(task.budget?.maxMs) > 0 ? Number(task.budget.maxMs) : (Number(task.budget?.maxDurationMs) > 0 ? Number(task.budget.maxDurationMs) : DEFAULT_BUDGET.maxMs),
-    maxTokens: Number(task.budget?.maxTokens) > 0 ? Number(task.budget.maxTokens) : 0,
+    maxTokens: task.budget && 'maxTokens' in task.budget ? (Number(task.budget.maxTokens) > 0 ? Number(task.budget.maxTokens) : 0) : DEFAULT_BUDGET.maxTokens,
   };
   const permissions = {
     autoPreview: task.permissions?.autoPreview !== false,
@@ -1841,6 +1882,7 @@ export async function runAgent(task, deps = {}) {
     lastAcceptance: null,
     approvals: [],
     pendingAnswers: [],
+    processedCommandIds: new Set(), // 指令重发去重（delivered 未 ack 时 heartbeat 会重发）
     paused: false,
     pollErrorShown: false,
     questionSeq: 0,
@@ -1853,12 +1895,22 @@ export async function runAgent(task, deps = {}) {
   state.startTs = state.nowFn();
   state.elapsedMs = () => state.nowFn() - state.startTs - state.excludedMs;
   state.emit = async (type, summary, detail) => {
+    const cleanDetail = detail !== undefined ? sanitizeDetail(detail, state.secrets) : undefined;
+    const cleanSummary = redact(truncateMiddle(String(summary || ''), 300), state.secrets);
     const event = {
       seq: ++state.seq,
       ts: state.nowFn(),
       type,
-      summary: redact(truncateMiddle(String(summary || ''), 300), state.secrets),
-      ...(detail !== undefined ? { detail: sanitizeDetail(detail, state.secrets) } : {}),
+      summary: cleanSummary,
+      note: cleanSummary,
+      usage: { steps: state.step, tokensUsed: state.tokensUsed },
+      step: state.step,
+      tokensUsed: state.tokensUsed,
+      ...(cleanDetail && cleanDetail.name ? { tool: cleanDetail.name } : {}),
+      ...(cleanDetail && cleanDetail.commandId ? { commandId: cleanDetail.commandId } : {}),
+      ...(cleanDetail && Array.isArray(cleanDetail.todos) ? { todos: cleanDetail.todos } : {}),
+      ...(cleanDetail && cleanDetail.stoppedReason ? { stoppedReason: cleanDetail.stoppedReason } : {}),
+      ...(cleanDetail !== undefined ? { detail: cleanDetail } : {}),
     };
     try {
       await deps.onEvent?.(event);
@@ -1876,7 +1928,7 @@ export async function runAgent(task, deps = {}) {
     const cmd = await waitForUserCommand(state, 'answer', questionId);
     if (cmd.unavailable) return { unavailable: true };
     const text = String(cmd.text || '');
-    await state.emit('question', `用户已答复：${truncateMiddle(text, 120)}`, { questionId, answer: text });
+    await state.emit('question', `用户已答复（指令已采纳）：${truncateMiddle(text, 120)}`, { questionId, answer: text, answered: true, commandId: cmd.id });
     return { text };
   };
   state.waitForApproval = async (action, detail, risk) => {
@@ -1887,8 +1939,8 @@ export async function runAgent(task, deps = {}) {
     const cmd = await waitForUserCommand(state, 'approval', approvalId);
     if (cmd.unavailable) return { unavailable: true };
     const approved = cmd.type === 'approve';
-    await state.emit('approval', `审批${approved ? '已批准' : '已拒绝'}：${truncateMiddle(action, 120)}`, {
-      approvalId, action, approved, text: cmd.text || undefined, status: approved ? 'approved' : 'rejected',
+    await state.emit('approval', `审批${approved ? '已批准' : '已拒绝'}（指令已采纳）：${truncateMiddle(action, 120)}`, {
+      approvalId, action, approved, text: cmd.text || undefined, status: approved ? 'approved' : 'rejected', commandId: cmd.id,
     });
     return { approved, text: String(cmd.text || '') };
   };
@@ -2074,7 +2126,7 @@ export async function runAgent(task, deps = {}) {
         : [];
       reply = `${e.message}。已执行 ${state.step} 步${changed.length ? `，已变更文件：${changed.join('、')}` : ''}。可凭检查点续跑。`;
       if (e.reason.startsWith('budget_')) {
-        await state.emit('budget', e.message, { step: state.step, tokensUsed: state.tokensUsed, budget });
+        await state.emit('budget', e.message, { step: state.step, tokensUsed: state.tokensUsed, budget, stoppedReason: e.reason });
       } else if (e.reason !== 'cancelled') {
         await state.emit('error', e.message, { stoppedReason: e.reason });
       }

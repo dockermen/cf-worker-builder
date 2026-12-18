@@ -3,9 +3,14 @@
  */
 
 export function json(data, status = 200) {
-  return new Response(JSON.stringify(data), {
+  const body = JSON.stringify(data);
+  return new Response(body, {
     status,
-    headers: { 'Content-Type': 'application/json; charset=utf-8' },
+    headers: {
+      'Content-Type': 'application/json; charset=utf-8',
+      // 显式长度避免部分客户端/代理在分块响应下读到截断（IncompleteRead）
+      'Content-Length': String(new TextEncoder().encode(body).length),
+    },
   });
 }
 

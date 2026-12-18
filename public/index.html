@@ -895,10 +895,10 @@
         <input id="setAgentMaxMinutes" type="number" min="1" placeholder="如 30" inputmode="numeric" />
       </label>
       <label>最大 Token
-        <input id="setAgentMaxTokens" type="number" min="1000" step="1000" placeholder="如 200000" inputmode="numeric" />
+        <input id="setAgentMaxTokens" type="number" min="0" step="1000" placeholder="默认 250000" inputmode="numeric" />
       </label>
     </div>
-    <p class="hint">Agent 任务达到任一预算上限会自动停止；留空表示使用后端默认值。保存设置时一并提交。</p>
+    <p class="hint">Agent 任务达到任一预算上限会自动停止（状态显示为已停止，可续跑）。默认预算：40 步 / 30 分钟 / 250000 Token；Token 留空用默认 250000，填 0 表示不限制。</p>
 
     <!-- GitHub Actions 配置 -->
     <div id="ghConfigBlock">
@@ -1761,7 +1761,7 @@ const agentState = {
   expanded: new Set(), diffOpen: false, cmdBusy: false,
   busyTaskId: null, terminalHandled: '', lastError: '',
 };
-const AGENT_ACTIVE = ['running', 'waiting', 'queued', 'pending', 'starting'];
+const AGENT_ACTIVE = ['running', 'waiting', 'waiting_input', 'waiting_approval', 'queued', 'pending', 'starting', 'paused', 'cancelling'];
 const AGENT_TERMINAL = ['done', 'completed', 'success', 'failed', 'error', 'cancelled', 'canceled', 'stopped'];
 
 function agentExecutorName(v) {
@@ -1769,8 +1769,9 @@ function agentExecutorName(v) {
 }
 function agentStatusLabel(v) {
   return ({ queued: '排队中', pending: '等待中', starting: '启动中', running: '运行中', waiting: '等待你的输入',
+    waiting_input: '等待你的回答', waiting_approval: '等待审批', cancelling: '取消中',
     paused: '已暂停', done: '已完成', completed: '已完成', success: '已完成', failed: '失败', error: '出错',
-    cancelled: '已取消', canceled: '已取消', stopped: '已停止' })[v] || (v || '未知状态');
+    cancelled: '已取消', canceled: '已取消', stopped: '已停止（可续跑）' })[v] || (v || '未知状态');
 }
 function agentFmtMs(ms) {
   const n = Number(ms);
@@ -1963,6 +1964,21 @@ function renderAgentPanel(task) {
     usageItem('Token', usage.tokensUsed, budget.maxTokens) +
     usageItem('耗时', usage.elapsedMs, budget.maxMs, agentFmtMs);
   if (usageHtml) html += '<div class="agent-usage">' + usageHtml + '</div>';
+  if (budget.maxSteps || budget.maxMs || budget.maxTokens != null) {
+    html += '<div class="agent-meta"><span><b>预算</b> ' + esc((budget.maxSteps || 40) + ' 步 / ' +
+      Math.round((budget.maxMs || 1800000) / 60000) + ' 分钟 / ' +
+      (budget.maxTokens ? budget.maxTokens + ' Token' : 'Token 不限')) + '</span></div>';
+  }
+  if (task.note) html += '<div class="agent-meta"><span>' + esc(task.note) + '</span></div>';
+  const commands = Array.isArray(task.commands) ? task.commands.slice(-8) : [];
+  if (commands.length) {
+    const cmdLabel = { steer: '插话', pause: '暂停', resume: '继续', cancel: '取消', answer: '回答', approve: '批准', reject: '拒绝' };
+    const stateLabel = { queued: '已发送，待送达', delivered: '已送达，待采纳', acked: '已采纳', expired: '未采纳（已过期）' };
+    html += '<div class="agent-section"><h5>指令送达状态</h5><ul class="agent-todos">' + commands.map((c) =>
+      '<li><span>' + esc(cmdLabel[c.type] || c.type || '指令') +
+      (c.text ? '：' + esc(String(c.text).slice(0, 80)) : '') +
+      ' — <b>' + esc(stateLabel[c.state] || c.state || '已发送') + '</b></span></li>').join('') + '</ul></div>';
+  }
 
   if (task.error) {
     html += '<div class="agent-error-text" style="margin-top:10px">' + esc(agentDetailText(task.error)) + '</div>' + agentRunnerHint(agentDetailText(task.error));
@@ -1990,7 +2006,8 @@ function renderAgentPanel(task) {
         const detail = agentDetailText(ev && ev.detail);
         return '<div class="agent-ev ' + meta.cls + (agentState.expanded.has(key) ? ' open' : '') + '" data-ev-key="' + esc(key) + '">' +
           '<div class="agent-ev-head" data-agent-act="event"><span class="agent-ev-icon">' + meta.icon + '</span>' +
-          '<span class="agent-ev-sum">' + esc((ev && (ev.summary || ev.type)) || '') + (detail ? ' <span class="muted">▸</span>' : '') + '</span>' +
+          '<span class="agent-ev-sum">' + (ev && ev.tool ? '<b>' + esc(ev.tool) + '</b> · ' : '') +
+          esc((ev && (ev.summary || ev.type)) || '') + (detail ? ' <span class="muted">▸</span>' : '') + '</span>' +
           '<span class="agent-ev-time">' + esc(agentFmtClock(ev && ev.ts)) + '</span></div>' +
           (detail ? '<div class="agent-ev-detail">' + esc(detail) + '</div>' : '') + '</div>';
       }).join('') + '</div></div>';
@@ -2026,13 +2043,15 @@ function renderAgentPanel(task) {
   html += renderAgentDiff(task.diff);
 
   const controls = [];
-  if (active) controls.push('<button type="button" class="btn ghost" data-agent-act="pause">⏸ 暂停</button>');
+  if (active && status !== 'paused' && status !== 'cancelling') controls.push('<button type="button" class="btn ghost" data-agent-act="pause">⏸ 暂停</button>');
   if (status === 'paused') controls.push('<button type="button" class="btn primary" data-agent-act="resume-cmd">▶ 继续</button>');
-  if (task.stalled && !AGENT_TERMINAL.includes(status)) controls.push('<button type="button" class="btn agent-warn" data-agent-act="resume-task">🔄 续跑（停滞恢复）</button>');
-  if (active || status === 'paused') controls.push('<button type="button" class="btn agent-danger" data-agent-act="cancel">✕ 取消任务</button>');
+  if ((task.stalled && !AGENT_TERMINAL.includes(status)) || ((status === 'stopped' || status === 'failed') && task.hasCheckpoint)) {
+    controls.push('<button type="button" class="btn agent-warn" data-agent-act="resume-task">🔄 续跑（凭检查点）</button>');
+  }
+  if (active && status !== 'cancelling') controls.push('<button type="button" class="btn agent-danger" data-agent-act="cancel">✕ 取消任务</button>');
   if (controls.length) html += '<div class="agent-controls">' + controls.join('') + '</div>';
 
-  if (active || status === 'paused') {
+  if (active && status !== 'cancelling') {
     html += '<div class="agent-steer"><input id="agentSteerInput" placeholder="插话：补充要求或纠正方向，Agent 下一步会看到…" />' +
       '<button type="button" class="btn ghost" data-agent-act="steer">插话发送</button></div>';
   }
@@ -2078,7 +2097,8 @@ async function fetchAgentTask(projectId, opts = {}) {
       state.busy = false; setBusy(false);
       toast(status === 'failed' || status === 'error' ? '🤖 Agent 任务失败，详情见任务面板'
         : status === 'cancelled' || status === 'canceled' ? '🤖 Agent 任务已取消'
-        : '🤖 Agent 任务已完成', status === 'failed' || status === 'error');
+        : status === 'stopped' ? '🤖 Agent 任务已停止（预算/验收），已完成部分已保留，可续跑'
+        : '🤖 Agent 任务已完成', status === 'failed' || status === 'error' || status === 'stopped');
       try {
         const d = await api('/api/projects/' + projectId);
         if (state.project && state.project.id === projectId) {
@@ -2152,7 +2172,10 @@ async function sendAgentMessage(text, typing) {
     agentState.busyTaskId = res.taskId || 'pending';
     agentState.terminalHandled = '';
     agentState.signature = '';
-    toast('🤖 Agent 任务已启动（' + agentExecutorName(res.executor || executor) + '），动态在上方任务面板实时更新');
+    const bgt = (res.task && res.task.budget) || budget || {};
+    toast('🤖 Agent 任务已启动（' + agentExecutorName(res.executor || executor) + '，预算 ' +
+      (bgt.maxSteps || 40) + ' 步/' + Math.round((bgt.maxMs || 1800000) / 60000) + ' 分钟/' +
+      (bgt.maxTokens ? bgt.maxTokens + ' Token' : bgt.maxTokens === 0 ? 'Token 不限' : '250000 Token') + '），动态在上方任务面板实时更新');
     const task = await fetchAgentTask(state.project.id, { fromSend: true });
     if (!task) {
       // 后端尚未回传任务详情：先占位展示并轮询
@@ -2460,7 +2483,7 @@ function openSettings() {
   const ab = s.agentBudget || {};
   $('#setAgentMaxSteps').value = ab.maxSteps || '';
   $('#setAgentMaxMinutes').value = ab.maxMs ? Math.round(ab.maxMs / 60000) : '';
-  $('#setAgentMaxTokens').value = ab.maxTokens || '';
+  $('#setAgentMaxTokens').value = ab.maxTokens != null ? ab.maxTokens : '';
   renderExecutorHealth();
   renderModelCapability(s.modelCapability || null);
   syncExecutorBlocks();
@@ -2629,10 +2652,11 @@ async function saveSettings() {
       const b = {};
       const steps = parseInt($('#setAgentMaxSteps').value, 10);
       const mins = parseInt($('#setAgentMaxMinutes').value, 10);
-      const toks = parseInt($('#setAgentMaxTokens').value, 10);
+      const toksRaw = $('#setAgentMaxTokens').value.trim();
+      const toks = parseInt(toksRaw, 10);
       if (steps > 0) b.maxSteps = steps;
       if (mins > 0) b.maxMs = mins * 60000;
-      if (toks > 0) b.maxTokens = toks;
+      b.maxTokens = toksRaw === '' ? '' : (toks >= 0 ? toks : ''); // 0 = 不限制；留空('') = 默认 250000
       return b;
     })(),
   };

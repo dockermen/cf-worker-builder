@@ -67,3 +67,11 @@ test('差异摘要增删行与路由变化', () => {
   assert.match(formatDiffSummary(diff), /新增/);
   assert.equal(diffSummary(newCode, newCode).changed, false);
 });
+
+
+test('需求卡过滤假路由（字段名拼接/前缀残片）', () => {
+  const card = buildRequirementCard('做待办应用，字段 /title/done/createdAt，接口 /api/todos 和 /api/', { code: '' });
+  assert.ok(card.routes.includes('/api/todos'));
+  assert.equal(card.routes.includes('/title/done/createdAt'), false);
+  assert.equal(card.routes.includes('/api/'), false);
+});

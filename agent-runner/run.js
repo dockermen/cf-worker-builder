@@ -15,7 +15,7 @@ import { fileURLToPath } from 'node:url';
 const TASK_ID = process.env.TASK_ID || '';
 const TASK_TOKEN = process.env.TASK_TOKEN || '';
 const BASE_URL = String(process.env.BUILDER_BASE_URL || '').replace(/\/+$/, '');
-const RUNNER_VERSION = '1.0.0';
+const RUNNER_VERSION = '1.1.0';
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const log = (...a) => console.log(`[runner ${TASK_ID.slice(0, 8)}]`, ...a);
 
@@ -115,26 +115,55 @@ async function runAgentMode(task) {
   const workspaceDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-workspace-'));
   let eventBuffer = [];
   let flushTimer = null;
+  let ackCommandIds = [];
+  let latestUsage = null;
+  let latestNote = '';
   const flushEvents = async () => {
-    if (!eventBuffer.length) return;
+    if (!eventBuffer.length && !ackCommandIds.length) return;
     const batch = eventBuffer; eventBuffer = [];
-    try { await postJson(`/api/tasks/${TASK_ID}/events`, { events: batch, runnerVersion: RUNNER_VERSION }, 2); }
-    catch (e) { log('事件上报失败（忽略）:', e.message); }
+    const ackSnapshot = [...new Set(ackCommandIds)];
+    try {
+      await postJson(`/api/tasks/${TASK_ID}/events`, { events: batch, runnerVersion: RUNNER_VERSION, ackCommandIds: ackSnapshot }, 2);
+      ackCommandIds = ackCommandIds.filter((id) => !ackSnapshot.includes(id));
+    } catch (e) { log('事件上报失败（忽略）:', e.message); }
   };
   const onEvent = (event) => {
+    if (event && event.commandId) ackCommandIds.push(String(event.commandId));
+    if (event && event.detail && event.detail.commandId) ackCommandIds.push(String(event.detail.commandId));
+    const usage = (event && event.usage) || (event && event.detail && event.detail.usage);
+    if (usage && (usage.steps != null || usage.tokensUsed != null)) {
+      latestUsage = { steps: Number(usage.steps) || 0, tokensUsed: Number(usage.tokensUsed) || 0 };
+    } else if (event && (event.step != null || event.tokensUsed != null)) {
+      latestUsage = { steps: Number(event.step) || 0, tokensUsed: Number(event.tokensUsed) || 0 };
+    }
+    if (event && (event.summary || event.note)) latestNote = String(event.summary || event.note).slice(0, 200);
     eventBuffer.push(event);
     if (eventBuffer.length >= 20) flushEvents().catch(() => {});
     else if (!flushTimer) flushTimer = setTimeout(() => { flushTimer = null; flushEvents().catch(() => {}); }, 3000);
   };
 
   let pendingCommands = [];
+  const pendingCommandIds = new Set();
   const heartbeat = async () => {
     try {
-      const r = await postJson(`/api/tasks/${TASK_ID}/heartbeat`, { runnerVersion: RUNNER_VERSION }, 1);
-      if (Array.isArray(r.commands)) pendingCommands.push(...r.commands);
+      const ackSnapshot = [...new Set(ackCommandIds)];
+      const r = await postJson(`/api/tasks/${TASK_ID}/heartbeat`, {
+        runnerVersion: RUNNER_VERSION,
+        note: latestNote || 'Agent 执行中',
+        ...(latestUsage ? { usage: latestUsage, steps: latestUsage.steps, tokensUsed: latestUsage.tokensUsed } : {}),
+        ...(ackSnapshot.length ? { ackCommandIds: ackSnapshot } : {}),
+      }, 1);
+      if (ackSnapshot.length) ackCommandIds = ackCommandIds.filter((id) => !ackSnapshot.includes(id));
+      if (Array.isArray(r.commands)) {
+        for (const cmd of r.commands) {
+          if (cmd && cmd.id) {
+            if (!pendingCommandIds.has(cmd.id)) { pendingCommandIds.add(cmd.id); pendingCommands.push(cmd); }
+          } else if (cmd) pendingCommands.push(cmd);
+        }
+      }
     } catch { /* 心跳失败不中断任务 */ }
   };
-  const beat = setInterval(heartbeat, 30000);
+  const beat = setInterval(heartbeat, 15000);
   beat.unref?.();
   await heartbeat();
 
@@ -168,7 +197,7 @@ async function runAgentMode(task) {
       fetchImpl: routedFetch,
       onEvent,
       onCheckpoint: async (cp) => { try { await postJson(`/api/tasks/${TASK_ID}/checkpoint`, { checkpoint: cp }, 2); } catch { /* ignore */ } },
-      pollCommands: async () => { await heartbeat(); const c = pendingCommands; pendingCommands = []; return c; },
+      pollCommands: async () => { await heartbeat(); const c = pendingCommands; pendingCommands = []; for (const cmd of c) if (cmd && cmd.id) pendingCommandIds.delete(cmd.id); return c; },
       previewDeploy: task.cf && task.cf.token ? previewDeploy : undefined,
     });
     await flushEvents();
@@ -178,7 +207,11 @@ async function runAgentMode(task) {
       files: result.files || null,
       previewUrl: result.previewUrl || '',
       tests: result.tests || null,
-      deployError: result.ok ? null : (result.stoppedReason || 'Agent 未完成'),
+      cancelled: result.stoppedReason === 'cancelled',
+      stoppedReason: result.stoppedReason || '',
+      ackCommandIds: [...new Set(ackCommandIds)],
+      deployError: result.ok || String(result.stoppedReason || '').startsWith('budget_') || result.stoppedReason === 'acceptance_failed'
+        ? null : (result.stoppedReason || 'Agent 未完成'),
       agent: {
         todos: result.todos || [], steps: result.steps || 0, tokensUsed: result.tokensUsed || 0,
         diff: result.diff || '', changedFiles: (result.changedFiles || []).map((f) => f.path || f),

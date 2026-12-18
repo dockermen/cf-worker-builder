@@ -38,7 +38,7 @@ import {
   MAX_CHECKPOINT_BYTES, normalizeBudget, normalizePermissions, planDispatch, makeTaskToken,
   timingSafeEqualStr, extractTaskToken, extractRunnerVersion, verifyTaskSignature,
   mergeEvents, applyEventToTask, isStalled, publicAgentTask, publicExecutorHealth,
-  publicModelCapability, normalizeFiles, deriveCodeFromFiles, sanitizeDeep,
+  publicModelCapability, normalizeFiles, deriveCodeFromFiles, sanitizeDeep, resolveAgentFinalStatus, mergeTodos,
 } from './agent-task.js';
 
 export default {
@@ -781,6 +781,20 @@ async function syncAgentChatStatus(store, task) {
   });
 }
 
+/** 公开视图 + 独立指令通道状态（queued/delivered/acked） */
+async function publicTaskWithCommands(store, task) {
+  if (!task) return null;
+  let commands = [];
+  try { commands = await store.listAgentCommands(task.id); } catch { commands = []; }
+  // 兼容旧任务里嵌在 task.commands 的未下发指令（只读展示，heartbeat 会迁移下发）
+  const known = new Set(commands.map((c) => c.id));
+  for (const c of Array.isArray(task.commands) ? task.commands : []) {
+    if (c && c.id && !known.has(c.id)) commands.push({ ...c, state: c.state || 'queued' });
+  }
+  commands.sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0));
+  return publicAgentTask(task, Date.now(), commands);
+}
+
 /** 终态后抹除任务内密钥快照（token 保留以便重复回调幂等应答，payload 已下发不可再拉） */
 function scrubTaskSecrets(task) {
   task.settings = {
@@ -895,7 +909,7 @@ async function agentStartAction(request, store, id) {
           ? '该项目已有 Agent 任务疑似卡住（心跳超时），请先续跑或取消后再新建'
           : '该项目已有 Agent 任务在执行中，请等待完成或先取消',
         code: 'AGENT_TASK_RUNNING',
-        task: publicAgentTask(latest),
+        task: await publicTaskWithCommands(store, latest),
       },
       409
     );
@@ -981,7 +995,7 @@ async function agentStartAction(request, store, id) {
   const dispatch = await dispatchAgentTask(store, settings, task, plan);
   if (!dispatch.ok) {
     await failAgentDispatch(store, project, task, dispatch.error);
-    return json({ error: dispatch.error, code: 'DISPATCH_FAILED', task: publicAgentTask(task) }, 502);
+    return json({ error: dispatch.error, code: 'DISPATCH_FAILED', task: await publicTaskWithCommands(store, task) }, 502);
   }
   await syncAgentChatStatus(store, task);
   return json({
@@ -994,7 +1008,7 @@ async function agentStartAction(request, store, id) {
     switchReason: dispatch.switchReason || '',
     blockedExecutors: plan.blocked,
     cfAvailable: !!cf,
-    task: publicAgentTask(task),
+    task: await publicTaskWithCommands(store, task),
   });
 }
 
@@ -1003,13 +1017,15 @@ async function agentTaskGetAction(store, id) {
   const project = await store.getProject(id);
   if (!project) return json({ error: '项目不存在' }, 404);
   const task = await store.getLatestAgentTask(id);
-  return json({ task: publicAgentTask(task) });
+  return json({ task: await publicTaskWithCommands(store, task) });
 }
 
 /**
  * POST /api/projects/:id/agent-task/command
  * body: { type:'pause'|'resume'|'cancel'|'steer'|'answer'|'approve'|'reject', text?, questionId?, approvalId? }
- * 命令入队，由 runner 下一次 heartbeat 取走；状态先行更新供前端展示。
+ * 命令先写独立 KV key（agent_cmd:{taskId}:{commandId}），再更新任务展示状态；
+ * runner heartbeat 下发并标记 delivered，core 采纳后事件/ack 回执标记 acked。
+ * 独立 key 避免 events/checkpoint/heartbeat 整条写 task 时并发覆盖吞指令。
  */
 async function agentCommandAction(request, store, id) {
   const project = await store.getProject(id);
@@ -1022,17 +1038,17 @@ async function agentCommandAction(request, store, id) {
   const task = await store.getLatestAgentTask(id);
   if (!task) return json({ error: '该项目暂无 Agent 任务' }, 404);
   if (TERMINAL_AGENT_STATUSES.includes(task.status)) {
-    return json({ error: `Agent 任务已结束（${task.status}），无法再下发命令`, code: 'TASK_FINISHED', task: publicAgentTask(task) }, 409);
+    return json({ error: `Agent 任务已结束（${task.status}），无法再下发命令`, code: 'TASK_FINISHED', task: await publicTaskWithCommands(store, task) }, 409);
   }
   const text = String(body.text != null ? body.text : body.answer || '').trim();
   if ((type === 'steer' || type === 'answer') && !text) {
     return json({ error: type === 'steer' ? 'steer 需要 text 指导内容' : 'answer 需要 text 回答内容' }, 400);
   }
   if (type === 'answer' && body.questionId && task.pendingQuestion && task.pendingQuestion.questionId && body.questionId !== task.pendingQuestion.questionId) {
-    return json({ error: '待回答的问题已变化，请刷新后重试', code: 'QUESTION_CHANGED', task: publicAgentTask(task) }, 409);
+    return json({ error: '待回答的问题已变化，请刷新后重试', code: 'QUESTION_CHANGED', task: await publicTaskWithCommands(store, task) }, 409);
   }
   if ((type === 'approve' || type === 'reject') && body.approvalId && task.pendingApproval && task.pendingApproval.approvalId && body.approvalId !== task.pendingApproval.approvalId) {
-    return json({ error: '待确认的操作已变化，请刷新后重试', code: 'APPROVAL_CHANGED', task: publicAgentTask(task) }, 409);
+    return json({ error: '待确认的操作已变化，请刷新后重试', code: 'APPROVAL_CHANGED', task: await publicTaskWithCommands(store, task) }, 409);
   }
 
   const command = {
@@ -1043,12 +1059,12 @@ async function agentCommandAction(request, store, id) {
     ...(body.approvalId ? { approvalId: String(body.approvalId) } : {}),
     createdAt: Date.now(),
   };
-  task.commands = [...(Array.isArray(task.commands) ? task.commands : []), command].slice(-50);
+  const storedCommand = await store.putAgentCommand(task.id, command);
 
   // cancel 且 runner 尚未拉取或已心跳超时：直接终结，不等 runner 确认
   if (type === 'cancel' && (!task.fetchedAt || isStalled(task))) {
     await finalizeCancelledAgentTask(store, project, task, '🛑 Agent 任务已取消');
-    return json({ ok: true, command, immediate: true, task: publicAgentTask(task) });
+    return json({ ok: true, command: storedCommand, immediate: true, task: await publicTaskWithCommands(store, task) });
   }
 
   if (type === 'pause' && ['running', 'waiting_input', 'waiting_approval', 'queued'].includes(task.status)) {
@@ -1077,7 +1093,7 @@ async function agentCommandAction(request, store, id) {
   task.updatedAt = Date.now();
   await store.saveAgentTask(task);
   await syncAgentChatStatus(store, task);
-  return json({ ok: true, command, task: publicAgentTask(task) });
+  return json({ ok: true, command: storedCommand, task: await publicTaskWithCommands(store, task) });
 }
 
 /** 取消终结（命令即时取消 / runner 上报 cancelled 事件共用） */
@@ -1088,10 +1104,12 @@ async function finalizeCancelledAgentTask(store, project, task, historyNote) {
   task.pendingQuestion = null;
   task.pendingApproval = null;
   task.commands = [];
+  task.note = 'Agent 任务已取消';
   task.finishedAt = Date.now();
   task.updatedAt = Date.now();
   scrubTaskSecrets(task);
   await store.saveAgentTask(task);
+  await store.expireAgentCommands(task.id).catch(() => {});
   const proj = project || (await store.getProject(task.projectId));
   if (proj) {
     proj.agentStatus = 'cancelled';
@@ -1110,7 +1128,7 @@ async function finalizeCancelledAgentTask(store, project, task, historyNote) {
 }
 
 /**
- * POST /api/projects/:id/agent-task/resume —— stalled/failed 且有 checkpoint 时换新 token 重新派发
+ * POST /api/projects/:id/agent-task/resume —— stalled/failed/stopped 且有 checkpoint 时换新 token 重新派发
  * body: { executor?:'auto'|'github'|'cnb' }（可换执行器）
  */
 async function agentResumeAction(request, store, id) {
@@ -1120,11 +1138,11 @@ async function agentResumeAction(request, store, id) {
   const task = await store.getLatestAgentTask(id);
   if (!task) return json({ error: '该项目暂无 Agent 任务' }, 404);
   const stalled = isStalled(task);
-  if (!stalled && task.status !== 'failed') {
-    return json({ error: `当前任务状态 ${task.status} 不可续跑（仅心跳超时 stalled 或 failed 可续跑）`, code: 'NOT_RESUMABLE', task: publicAgentTask(task) }, 409);
+  if (!stalled && task.status !== 'failed' && task.status !== 'stopped') {
+    return json({ error: `当前任务状态 ${task.status} 不可续跑（仅心跳超时 stalled、failed 或预算停机 stopped 可续跑）`, code: 'NOT_RESUMABLE', task: await publicTaskWithCommands(store, task) }, 409);
   }
   if (!task.checkpoint) {
-    return json({ error: '该任务没有检查点（checkpoint），无法续跑，请新建 Agent 任务', code: 'NO_CHECKPOINT', task: publicAgentTask(task) }, 409);
+    return json({ error: '该任务没有检查点（checkpoint），无法续跑，请新建 Agent 任务', code: 'NO_CHECKPOINT', task: await publicTaskWithCommands(store, task) }, 409);
   }
   const chatStatus = await store.getChatStatus(id);
   if (chatStatus && chatStatus.status === 'running' && chatStatus.taskId && chatStatus.taskId !== task.id) {
@@ -1148,7 +1166,10 @@ async function agentResumeAction(request, store, id) {
   task.error = '';
   task.finishedAt = null;
   task.degraded = false;
-  task.commands = (Array.isArray(task.commands) ? task.commands : []).filter((c) => ['steer', 'answer', 'approve', 'reject'].includes(c.type));
+  task.commands = [];
+  task.stoppedReason = '';
+  // 独立指令通道：未 ack 的 steer/answer/approve/reject 保留续跑下发，pause/cancel 过期
+  await store.expireAgentCommands(task.id, (c) => ['pause', 'cancel'].includes(c.type)).catch(() => {});
   task.pendingQuestion = null;
   task.pendingApproval = null;
   task.resumeCount = (task.resumeCount || 0) + 1;
@@ -1171,7 +1192,7 @@ async function agentResumeAction(request, store, id) {
   const dispatch = await dispatchAgentTask(store, settings, task, plan);
   if (!dispatch.ok) {
     await failAgentDispatch(store, project, task, dispatch.error);
-    return json({ error: dispatch.error, code: 'DISPATCH_FAILED', task: publicAgentTask(task) }, 502);
+    return json({ error: dispatch.error, code: 'DISPATCH_FAILED', task: await publicTaskWithCommands(store, task) }, 502);
   }
   await syncAgentChatStatus(store, task);
   return json({
@@ -1184,7 +1205,7 @@ async function agentResumeAction(request, store, id) {
     switchReason: dispatch.switchReason || '',
     blockedExecutors: plan.blocked,
     resumeCount: task.resumeCount,
-    task: publicAgentTask(task),
+    task: await publicTaskWithCommands(store, task),
   });
 }
 
@@ -1223,7 +1244,7 @@ async function asyncChatAction(request, store, id) {
   // 同项目串行：Agent 任务进行中时不允许再起后台对话任务
   const runningAgent = await store.getLatestAgentTask(id);
   if (runningAgent && ACTIVE_AGENT_STATUSES.includes(runningAgent.status)) {
-    return json({ error: '该项目已有 Agent 任务在执行中，请等待完成或先取消', code: 'AGENT_TASK_RUNNING', task: publicAgentTask(runningAgent) }, 409);
+    return json({ error: '该项目已有 Agent 任务在执行中，请等待完成或先取消', code: 'AGENT_TASK_RUNNING', task: await publicTaskWithCommands(store, runningAgent) }, 409);
   }
 
   // 用户消息立即持久化（重试去重；即使后续失败，切换页面后记录也不丢失）
@@ -1481,11 +1502,13 @@ async function taskEventsAction(request, store, taskId, url, body, rawBody) {
     return json({ ok: true, ignored: true, accepted: 0, duplicates: 0, pendingCommands: 0 });
   }
   const incoming = Array.isArray(body.events) ? body.events : body.event ? [body.event] : body.type ? [body] : [];
-  const { accepted, duplicates } = mergeEvents(task, incoming);
+  const { accepted, duplicates, ackCommandIds } = mergeEvents(task, incoming);
+  const ackIds = [...ackCommandIds, ...(Array.isArray(body.ackCommandIds) ? body.ackCommandIds : [])];
+  if (ackIds.length) await store.ackAgentCommands(task.id, ackIds).catch(() => {});
   await noteRunnerSeen(store, task, request, url, body);
 
   // runner 上报 cancelled 且正处于 cancelling：直接终结
-  const cancelledEvent = incoming.some((e) => e && String(e.type || '').toLowerCase() === 'cancelled');
+  const cancelledEvent = incoming.some((e) => e && ['cancelled', 'cancel'].includes(String(e.type || '').toLowerCase()));
   if (task.mode === 'agent' && cancelledEvent && task.status === 'cancelling') {
     await finalizeCancelledAgentTask(store, null, task, '🛑 Agent 任务已取消');
     return json({ ok: true, accepted, duplicates, status: task.status, pendingCommands: 0 });
@@ -1502,9 +1525,10 @@ async function taskEventsAction(request, store, taskId, url, body, rawBody) {
       round: (task.usage && task.usage.steps) || 0, note: task.note || '执行中…', updatedAt: Date.now(),
     });
   }
+  const pending = await store.listAgentCommands(task.id).catch(() => []);
   return json({
     ok: true, accepted, duplicates, status: task.status,
-    pendingCommands: Array.isArray(task.commands) ? task.commands.length : 0,
+    pendingCommands: pending.filter((c) => c.state === 'queued' || c.state === 'delivered').length,
   });
 }
 
@@ -1528,7 +1552,13 @@ async function taskCheckpointAction(request, store, taskId, url, body, rawBody) 
   task.checkpointAt = Date.now();
   task.heartbeatAt = Date.now();
   task.updatedAt = Date.now();
-  if (body.usage || body.todos) applyEventToTask(task, { type: 'checkpoint', usage: body.usage, todos: body.todos });
+  const cpUsage = body.usage || (checkpoint && (checkpoint.step != null || checkpoint.tokensUsed != null)
+    ? { steps: checkpoint.step, tokensUsed: checkpoint.tokensUsed } : null);
+  const cpTodos = body.todos || (checkpoint && checkpoint.todos);
+  if (cpUsage || cpTodos) applyEventToTask(task, { type: 'checkpoint', usage: cpUsage, todos: cpTodos });
+  if (Array.isArray(body.ackCommandIds) && body.ackCommandIds.length) {
+    await store.ackAgentCommands(task.id, body.ackCommandIds).catch(() => {});
+  }
   await noteRunnerSeen(store, task, request, url, body);
   if (task.mode === 'agent') {
     await store.saveAgentTask(task);
@@ -1539,7 +1569,7 @@ async function taskCheckpointAction(request, store, taskId, url, body, rawBody) 
   return json({ ok: true, checkpointAt: task.checkpointAt });
 }
 
-/** POST /api/tasks/:id/heartbeat —— 更新心跳，返回待下发 commands（取走即清） */
+/** POST /api/tasks/:id/heartbeat —— 更新心跳/usage，ack 已采纳指令，返回待下发 commands（独立 key，delivered 不删除） */
 async function taskHeartbeatAction(request, store, taskId, url, body, rawBody) {
   const { task, response } = await authenticateTask(store, taskId, request, url, body, rawBody);
   if (response) return response;
@@ -1556,8 +1586,15 @@ async function taskHeartbeatAction(request, store, taskId, url, body, rawBody) {
     });
   }
   await noteRunnerSeen(store, task, request, url, body);
-  const commands = Array.isArray(task.commands) ? task.commands : [];
+  if (Array.isArray(body.ackCommandIds) && body.ackCommandIds.length) {
+    await store.ackAgentCommands(task.id, body.ackCommandIds).catch(() => {});
+  }
+  // 迁移旧任务嵌在 task.commands 的指令到独立 key（兼容已派发旧任务）
+  for (const legacy of Array.isArray(task.commands) ? task.commands : []) {
+    if (legacy && legacy.id) await store.putAgentCommand(task.id, legacy).catch(() => {});
+  }
   task.commands = [];
+  const commands = task.mode === 'agent' ? await store.deliverAgentCommands(task.id).catch(() => []) : [];
   if (task.mode === 'agent') {
     await store.saveAgentTask(task);
     await syncAgentChatStatus(store, task);
@@ -1590,6 +1627,9 @@ async function taskProgressAction(request, store, taskId, url, body, rawBody) {
     usage: body.usage, steps: body.steps != null ? body.steps : body.round, tokensUsed: body.tokensUsed,
   });
   await noteRunnerSeen(store, task, request, url, body);
+  if (Array.isArray(body.ackCommandIds) && body.ackCommandIds.length) {
+    await store.ackAgentCommands(task.id, body.ackCommandIds).catch(() => {});
+  }
   if (task.mode === 'agent') {
     await store.saveAgentTask(task);
     await syncAgentChatStatus(store, task);
@@ -1606,7 +1646,8 @@ async function taskProgressAction(request, store, taskId, url, body, rawBody) {
       updatedAt: Date.now(),
     });
   }
-  return json({ ok: true, pendingCommands: Array.isArray(task.commands) ? task.commands.length : 0 });
+  const pending = await store.listAgentCommands(task.id).catch(() => []);
+  return json({ ok: true, pendingCommands: pending.filter((c) => c.state === 'queued' || c.state === 'delivered').length });
 }
 
 /** runner 回传结果：写回对话历史/代码/版本/记忆，并清理状态（Agent 任务保留记录供查看/续跑） */
@@ -1617,6 +1658,9 @@ async function taskResultAction(request, store, taskId, url, body, rawBody) {
     return json({ ok: true, duplicate: true, status: task.status });
   }
   await noteRunnerSeen(store, task, request, url, body);
+  if (Array.isArray(body.ackCommandIds) && body.ackCommandIds.length) {
+    await store.ackAgentCommands(task.id, body.ackCommandIds).catch(() => {});
+  }
   const r = await finishAsyncTask(store, task, body);
   return json(r.ok ? { ok: true, status: r.status, degraded: !!r.degraded } : { error: r.error }, r.ok ? 200 : 500);
 }
@@ -1654,7 +1698,9 @@ async function finishAsyncTask(store, task, payload) {
   const error = String(payload.error || '').trim();
   const reply = String(payload.reply || '').trim();
   const agentInfo = payload.agent && typeof payload.agent === 'object' ? payload.agent : null;
-  const cancelled = payload.cancelled === true || error === 'cancelled' || (task.status === 'cancelling' && /cancel/i.test(error));
+  const stoppedReason = String(payload.stoppedReason || (agentInfo && agentInfo.stoppedReason) || '').trim();
+  const cancelled = payload.cancelled === true || error === 'cancelled' || stoppedReason === 'cancelled'
+    || (task.status === 'cancelling' && /cancel/i.test(error));
   if (isAgent && !agentInfo && !cancelled) task.degraded = true;
 
   const files = normalizeFiles(payload.files || (agentInfo && agentInfo.files));
@@ -1665,12 +1711,12 @@ async function finishAsyncTask(store, task, payload) {
     || (files ? files.map((f) => f.path) : []);
   const memoryV2 = payload.memoryV2 || (agentInfo && agentInfo.memoryV2) || null;
 
-  let finalStatus = 'done';
+  // 预算/验收停机是 stopped（保留部分成果、可续跑），绝不能显示 done
+  let finalStatus = isAgent ? resolveAgentFinalStatus(payload, task) : (cancelled ? 'cancelled' : error ? 'failed' : 'done');
   if (cancelled) {
     finalStatus = 'cancelled';
     project.history.push({ role: 'system', content: '🛑 Agent 任务已取消' });
-  } else if (error) {
-    finalStatus = 'failed';
+  } else if (finalStatus === 'failed') {
     const logLink = task.ghRunUrl ? `（运行日志：${task.ghRunUrl}）` : (task.buildLogUrl ? `（构建日志：${task.buildLogUrl}）` : '');
     project.history.push({ role: 'system', content: `⚠️ 对话任务执行失败：${error.slice(0, 500)}${logLink}` });
   } else {
@@ -1701,11 +1747,12 @@ async function finishAsyncTask(store, task, payload) {
       if (payload.tests) project.history.push({ role: 'system', content: formatTestChecklist(payload.tests) });
       await updateProjectMemory(store, settings, project, task.userMessage);
       pushVersion(project, String(task.userMessage || '对话生成并预览').slice(0, 40), payload.previewUrl, { deployed: false, preview: true });
-    } else if (code && task.autoPreview !== false) {
+    } else if (code && finalStatus === 'done' && task.autoPreview !== false) {
       // 旧 runner 未做预览：构建器侧补做预览部署+自动测试+自修复，保证不直上生产
+      // stopped（预算停机）不补做，避免停机后继续消耗模型额度
       await runPreviewWorkflow({ store, settings, project, message: task.userMessage, autoPreview: true, repair: true });
       await updateProjectMemory(store, settings, project, task.userMessage);
-    } else if (payload.deployError) {
+    } else if (payload.deployError && finalStatus === 'done') {
       project.history.push({ role: 'system', content: `⚠️ 代码已生成，但预览部署失败：${payload.deployError}` });
     } else if (isAgent && (files || code)) {
       // Agent 改了文件但未做预览（如无 CF 凭据）：仍留版本快照便于回滚
@@ -1714,6 +1761,12 @@ async function finishAsyncTask(store, task, payload) {
     if (isAgent && diff != null) {
       const diffText = formatAgentDiff(diff, changedFiles);
       if (diffText) project.history.push({ role: 'system', content: `📝 变更摘要：${diffText}`.slice(0, 1200) });
+    }
+    if (finalStatus === 'stopped') {
+      project.history.push({
+        role: 'system',
+        content: `⏸️ Agent 任务已停止（${stoppedReason || payload.deployError || 'budget'}），已完成部分已保留，可凭检查点续跑。`,
+      });
     }
   }
   if (isAgent && task.degraded) {
@@ -1726,7 +1779,12 @@ async function finishAsyncTask(store, task, payload) {
   if (isAgent) {
     task.status = finalStatus;
     task.stage = finalStatus;
-    task.error = cancelled ? '' : error.slice(0, 1000);
+    task.stoppedReason = stoppedReason || (finalStatus === 'stopped' ? String(payload.deployError || 'budget') : '');
+    task.note = finalStatus === 'done' ? 'Agent 任务已完成'
+      : finalStatus === 'stopped' ? `Agent 任务已停止（${task.stoppedReason}），可凭检查点续跑`
+      : finalStatus === 'cancelled' ? 'Agent 任务已取消'
+      : `Agent 任务失败：${error.slice(0, 200)}`;
+    task.error = cancelled || finalStatus === 'stopped' ? '' : error.slice(0, 1000);
     task.finishedAt = Date.now();
     task.updatedAt = Date.now();
     task.heartbeatAt = Date.now();
@@ -1734,7 +1792,10 @@ async function finishAsyncTask(store, task, payload) {
     task.pendingApproval = null;
     task.commands = [];
     if (agentInfo) {
-      if (Array.isArray(agentInfo.todos)) task.todos = sanitizeDeep(agentInfo.todos.slice(0, 100));
+      if (Array.isArray(agentInfo.todos)) {
+        // 结果 todo 与运行中清单合并，避免单项/截断清单覆盖完整清单
+        task.todos = mergeTodos(task.todos, sanitizeDeep(agentInfo.todos.slice(0, 100)));
+      }
       applyEventToTask(task, { type: 'result', steps: agentInfo.steps, tokensUsed: agentInfo.tokensUsed });
     }
     if (diff != null) task.diff = sanitizeDeep(diff, 0, 20000);
@@ -1757,14 +1818,17 @@ async function finishAsyncTask(store, task, payload) {
       previewUrl: task.previewUrl || '',
       tests: task.tests || null,
       degraded: !!task.degraded,
+      stoppedReason: task.stoppedReason || '',
       error: task.error,
     };
   }
   project.updatedAt = Date.now();
   await store.saveProject(project);
   await store.clearChatStatus(project.id);
-  if (isAgent) await store.saveAgentTask(task);
-  else await store.deleteTask(task.id);
+  if (isAgent) {
+    await store.saveAgentTask(task);
+    await store.expireAgentCommands(task.id).catch(() => {});
+  } else await store.deleteTask(task.id);
   return { ok: true, status: finalStatus, degraded: !!task.degraded };
 }
 

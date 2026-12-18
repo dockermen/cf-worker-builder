@@ -2,7 +2,7 @@
  * Agent V1 后端任务协议 v2 —— 纯逻辑层（无网络 / 无 KV 直接访问，便于单测）
  *
  * 契约（与 agent-core / agent-runner 对齐）：
- * - AGENT_CORE_VERSION = '1.0.0'，runner 任务 payload 含
+ * - AGENT_CORE_VERSION = '1.1.0'，runner 任务 payload 含
  *   mode:'agent', protocol:2, minRunnerVersion:'1.0.0',
  *   project:{id,name,workerName,code,files,repo}, userMessage, requirementCard,
  *   settings, cf, budget, permissions, checkpoint
@@ -11,17 +11,17 @@
  */
 
 export const AGENT_PROTOCOL = 2;
-export const AGENT_CORE_VERSION = '1.0.0';
+export const AGENT_CORE_VERSION = '1.1.0';
 export const MIN_RUNNER_VERSION = '1.0.0';
 
-/** 默认预算：40 步 / 30 分钟 / token 不限（可配） */
-export const DEFAULT_AGENT_BUDGET = { maxSteps: 40, maxDurationMs: 30 * 60 * 1000, maxTokens: null };
+/** 默认预算：40 步 / 30 分钟 / 25 万 token（设置可改；maxTokens=0 表示显式不限） */
+export const DEFAULT_AGENT_BUDGET = { maxSteps: 40, maxDurationMs: 30 * 60 * 1000, maxTokens: 250000 };
 
 /** 默认权限：可改代码 + 自动预览；正式部署必须人工确认 */
 export const DEFAULT_AGENT_PERMISSIONS = { editCode: true, autoPreview: true, productionDeploy: 'confirm' };
 
 export const ACTIVE_AGENT_STATUSES = ['queued', 'running', 'waiting_input', 'waiting_approval', 'paused', 'cancelling'];
-export const TERMINAL_AGENT_STATUSES = ['done', 'failed', 'cancelled'];
+export const TERMINAL_AGENT_STATUSES = ['done', 'failed', 'cancelled', 'stopped'];
 
 /** 心跳超时判定：已拉取任务 3 分钟无心跳视为 stalled；未拉取（排队中）放宽到 15 分钟 */
 export const STALLED_HEARTBEAT_MS = 3 * 60 * 1000;
@@ -61,7 +61,7 @@ function clampInt(v, min, max, fallback) {
 
 /**
  * 归一化预算：input 可为 {maxSteps, maxDurationMs|maxMinutes, maxTokens|tokenBudget}
- * defaults 为 settings.agentBudget（已归一化或原始均可）。maxTokens=null 表示不限。
+ * defaults 为 settings.agentBudget（已归一化或原始均可）。maxTokens=0 表示显式不限，缺失默认 250000。
  */
 export function normalizeBudget(input, defaults) {
   const d = { ...DEFAULT_AGENT_BUDGET, ...(defaults || {}) };
@@ -74,11 +74,21 @@ export function normalizeBudget(input, defaults) {
     : src.maxMinutes != null
       ? Number(src.maxMinutes) * 60 * 1000
       : d.maxDurationMs;
-  let maxTokens = d.maxTokens != null ? d.maxTokens : null;
+  // token 语义：正数=上限，0=显式不限；缺失/null（旧设置）=默认 25 万。
+  // 这样旧的「不限」隐式值会迁移到新默认，而用户显式设 0 关闭可持久保留。
+  let maxTokens = DEFAULT_AGENT_BUDGET.maxTokens;
+  const defaultTokens = defaults && typeof defaults === 'object'
+    ? (defaults.maxTokens !== undefined ? defaults.maxTokens : defaults.tokenBudget)
+    : undefined;
+  if (defaultTokens === 0 || defaultTokens === '0') maxTokens = 0;
+  else if (Number(defaultTokens) > 0) maxTokens = Math.round(Number(defaultTokens));
   if ('maxTokens' in src || 'tokenBudget' in src) {
     const rawTokens = src.maxTokens !== undefined ? src.maxTokens : src.tokenBudget;
-    const n = Number(rawTokens);
-    maxTokens = Number.isFinite(n) && n > 0 ? Math.round(n) : null; // 显式 null/0 = 不限
+    if (rawTokens === '') maxTokens = DEFAULT_AGENT_BUDGET.maxTokens; // 留空 = 默认 25 万
+    else {
+      const n = Number(rawTokens);
+      maxTokens = Number.isFinite(n) && n > 0 ? Math.round(n) : 0; // 显式 null/0 = 不限
+    }
   }
   return {
     maxSteps: clampInt(src.maxSteps != null ? src.maxSteps : d.maxSteps, 1, 500, DEFAULT_AGENT_BUDGET.maxSteps),
@@ -284,49 +294,183 @@ function mergeUsage(task, src) {
   if (Number.isFinite(tokens) && tokens > (task.usage.tokensUsed || 0)) task.usage.tokensUsed = tokens;
 }
 
+/**
+ * 归一化 runner 事件。旧版 agent-core 把业务字段放在 detail 里：
+ * {seq,ts,type,summary,detail:{todos,usage,name,commandId,...}}；
+ * 后端此前只读顶层字段，导致 usage/todos/note/tool 全部丢失。
+ * 这里统一展开 detail（顶层优先），并补 tool/commandId/usage/note。
+ */
+export function normalizeAgentEvent(raw) {
+  if (!raw || typeof raw !== 'object') return { type: 'event' };
+  const detail = raw.detail && typeof raw.detail === 'object' && !Array.isArray(raw.detail) ? raw.detail : {};
+  const ev = { ...detail, ...raw, detail: raw.detail };
+  ev.type = String(raw.type || detail.type || 'event').slice(0, 60);
+  ev.summary = String(raw.summary || raw.note || raw.message || detail.summary || detail.note || detail.message || '').slice(0, 1000);
+  ev.note = String(raw.note || raw.message || raw.summary || detail.note || detail.message || detail.summary || '').slice(0, 1000);
+  const tool = raw.tool || raw.name || detail.tool || detail.name || '';
+  if (tool) ev.tool = String(tool).slice(0, 80);
+  const commandId = raw.commandId || detail.commandId || '';
+  if (commandId) ev.commandId = String(commandId);
+  const usage = raw.usage || detail.usage || null;
+  const steps = Number(raw.steps != null ? raw.steps : raw.step != null ? raw.step : detail.steps != null ? detail.steps : detail.step);
+  const tokensUsed = Number(raw.tokensUsed != null ? raw.tokensUsed : detail.tokensUsed);
+  if (usage || Number.isFinite(steps) || Number.isFinite(tokensUsed)) {
+    ev.usage = {
+      ...(usage && typeof usage === 'object' ? usage : {}),
+      ...(Number.isFinite(steps) ? { steps } : {}),
+      ...(Number.isFinite(tokensUsed) ? { tokensUsed } : {}),
+    };
+    if (Number.isFinite(steps)) ev.steps = steps;
+    if (Number.isFinite(tokensUsed)) ev.tokensUsed = tokensUsed;
+  }
+  if (!Array.isArray(ev.todos) && Array.isArray(detail.todos)) ev.todos = detail.todos;
+  if (ev.pendingQuestion === undefined && detail.pendingQuestion !== undefined) ev.pendingQuestion = detail.pendingQuestion;
+  if (ev.pendingApproval === undefined && detail.pendingApproval !== undefined) ev.pendingApproval = detail.pendingApproval;
+  if (!ev.questionId && detail.questionId) ev.questionId = detail.questionId;
+  if (!ev.approvalId && detail.approvalId) ev.approvalId = detail.approvalId;
+  if (!ev.stoppedReason && detail.stoppedReason) ev.stoppedReason = detail.stoppedReason;
+  return ev;
+}
+
+function todoKey(t) {
+  return String((t && (t.id || t.title || t.text || t.name)) || '').trim().toLowerCase();
+}
+
+/**
+ * 合并 todo：模型常只回传单项更新，不能把完整清单覆盖成 1 项。
+ * - incoming 为完整新清单（>=2 项且含新标题）时以 incoming 为准，但保留同标题旧 id；
+ * - incoming 是子集/单项时合并进现有清单，未提及项保留。
+ */
+export function mergeTodos(existing, incoming) {
+  const clean = (list) => (Array.isArray(list) ? list : []).slice(0, 100)
+    .filter((t) => t && typeof t === 'object' && (t.title || t.text || t.name))
+    .map((t) => ({
+      id: t.id ? String(t.id) : '',
+      title: String(t.title || t.text || t.name).slice(0, 300),
+      status: String(t.status || 'pending'),
+    }));
+  const oldList = clean(existing);
+  const newList = clean(incoming);
+  const withIds = (list) => list.map((t, i) => ({ ...t, id: t.id || `todo-${i + 1}` }));
+  if (!newList.length) return withIds(oldList);
+  if (!oldList.length) return withIds(newList);
+  const oldByTitle = new Map(oldList.map((t) => [String(t.title).trim().toLowerCase(), t]));
+  const oldById = new Map(oldList.filter((t) => t.id).map((t) => [String(t.id).toLowerCase(), t]));
+  const findOld = (t) => oldByTitle.get(String(t.title).trim().toLowerCase()) || (t.id ? oldById.get(String(t.id).toLowerCase()) : null);
+  const matched = newList.filter((t) => findOld(t)).length;
+  const looksLikeFullReplacement = newList.length >= 2 && matched < newList.length;
+  if (looksLikeFullReplacement) {
+    return withIds(newList.map((t) => {
+      const old = findOld(t);
+      return old && old.id ? { ...t, id: old.id } : t;
+    }));
+  }
+  const out = withIds(oldList);
+  for (const t of newList) {
+    const idx = out.findIndex((x) => String(x.title).trim().toLowerCase() === String(t.title).trim().toLowerCase()
+      || (t.id && String(x.id).toLowerCase() === String(t.id).toLowerCase()));
+    if (idx >= 0) out[idx] = { ...out[idx], title: t.title, status: t.status };
+    else out.push({ ...t, id: t.id || `todo-${out.length + 1}` });
+  }
+  return out.slice(0, 100);
+}
+
+/** 预算/验收等停机原因分类：stopped 不是 done，也不是普通 failed */
+export function classifyStoppedReason(reason) {
+  const r = String(reason || '');
+  if (!r) return '';
+  if (r === 'cancelled') return 'cancelled';
+  if (/^budget_/.test(r) || r === 'acceptance_failed') return 'stopped';
+  return 'failed';
+}
+
+export function resolveAgentFinalStatus(payload, task) {
+  const p = payload || {};
+  const agent = p.agent && typeof p.agent === 'object' ? p.agent : {};
+  const reason = String(p.stoppedReason || agent.stoppedReason || '').trim();
+  const error = String(p.error || '').trim();
+  if (p.cancelled === true || error === 'cancelled' || reason === 'cancelled'
+    || (task && task.status === 'cancelling' && /cancel/i.test(error))) return 'cancelled';
+  if (reason) return classifyStoppedReason(reason);
+  // 旧 runner 把 stoppedReason 放进 deployError
+  const deployError = String(p.deployError || '').trim();
+  if (/^(budget_|acceptance_failed)/.test(deployError)) return 'stopped';
+  if (error) return 'failed';
+  return 'done';
+}
+
 /** 把单个事件的副作用应用到任务（stage/todos/pending/usage/diff 等） */
-export function applyEventToTask(task, ev) {
+export function applyEventToTask(task, rawEv) {
+  const ev = normalizeAgentEvent(rawEv);
   const type = String(ev.type || '').toLowerCase();
   if (ev.stage) task.stage = String(ev.stage).slice(0, 60);
-  if (ev.note || ev.message) task.note = String(ev.note || ev.message).slice(0, 500);
-  if (Array.isArray(ev.todos)) task.todos = sanitizeDeep(ev.todos.slice(0, 100));
+  if (ev.note) task.note = String(ev.note).slice(0, 500);
+  if (Array.isArray(ev.todos)) task.todos = mergeTodos(task.todos, sanitizeDeep(ev.todos.slice(0, 100)));
   mergeUsage(task, ev.usage);
   mergeUsage(task, ev);
   if (ev.diff != null) task.diff = sanitizeDeep(ev.diff, 0, 20000);
   if (Array.isArray(ev.changedFiles)) task.changedFiles = ev.changedFiles.map(String).slice(0, 200);
   if (ev.previewUrl) task.previewUrl = String(ev.previewUrl);
   if (ev.tests != null) task.tests = sanitizeDeep(ev.tests);
+  if (ev.stoppedReason) task.stoppedReason = String(ev.stoppedReason).slice(0, 80);
 
   const terminal = TERMINAL_AGENT_STATUSES.includes(task.status);
   const cancelling = task.status === 'cancelling';
-  if (terminal) return;
+  if (terminal) return ev;
 
-  if (ev.pendingQuestion || ['question', 'ask', 'waiting_input', 'need_input'].includes(type)) {
-    if (ev.pendingQuestion || ev.questionId || ev.question || ev.text) {
-      task.pendingQuestion = normalizePendingQuestion(ev.pendingQuestion || ev);
+  const detail = ev.detail && typeof ev.detail === 'object' ? ev.detail : {};
+  const answered = detail.answer !== undefined || ev.answer !== undefined || detail.status === 'answered';
+  const approvalDecided = detail.approved !== undefined || ev.approved !== undefined
+    || ['approved', 'rejected'].includes(String(detail.status || ev.status || ''));
+
+  if (type === 'budget' || /^budget_/.test(String(ev.stoppedReason || ''))) {
+    task.status = 'stopped';
+    task.stage = 'stopped';
+    task.stoppedReason = String(ev.stoppedReason || 'budget').slice(0, 80);
+    task.note = ev.note || '预算超限，任务已停止（可凭检查点续跑）';
+  } else if (type === 'done' && (detail.ok === false || ev.ok === false || ev.stoppedReason)) {
+    const cls = classifyStoppedReason(ev.stoppedReason || 'error');
+    task.status = cls || 'stopped';
+    task.stage = task.status;
+    task.note = ev.note || (task.status === 'stopped' ? '任务已停止（可凭检查点续跑）' : task.note);
+  } else if (answered && ['question', 'ask', 'waiting_input', 'need_input'].includes(type)) {
+    task.pendingQuestion = null;
+    if (!cancelling) { task.status = 'running'; task.stage = 'running'; }
+  } else if (approvalDecided && ['approval', 'waiting_approval', 'approve_request', 'need_approval'].includes(type)) {
+    task.pendingApproval = null;
+    if (!cancelling) { task.status = 'running'; task.stage = 'running'; }
+  } else if (ev.pendingQuestion || ['question', 'ask', 'waiting_input', 'need_input'].includes(type)) {
+    if (ev.pendingQuestion || ev.questionId || ev.question || detail.question) {
+      task.pendingQuestion = normalizePendingQuestion(ev.pendingQuestion || { ...detail, ...ev });
     }
     if (!cancelling) task.status = 'waiting_input';
-    task.stage = task.stage || 'waiting_input';
+    task.stage = 'waiting_input';
   } else if (ev.pendingApproval || ['approval', 'waiting_approval', 'approve_request', 'need_approval'].includes(type)) {
-    if (ev.pendingApproval || ev.approvalId || ev.action || ev.summary) {
-      task.pendingApproval = normalizePendingApproval(ev.pendingApproval || ev);
+    if (ev.pendingApproval || ev.approvalId || ev.action || detail.action) {
+      task.pendingApproval = normalizePendingApproval(ev.pendingApproval || { ...detail, ...ev });
     }
     if (!cancelling) task.status = 'waiting_approval';
-    task.stage = task.stage || 'waiting_approval';
-  } else if (type === 'paused') {
-    if (!cancelling) task.status = 'paused';
-  } else if (['resumed', 'running', 'started'].includes(type)) {
-    if (!cancelling) task.status = 'running';
-    if (type === 'resumed') { task.pendingQuestion = task.pendingQuestion || null; }
+    task.stage = 'waiting_approval';
+  } else if (type === 'pause' || type === 'paused') {
+    if (!cancelling) { task.status = 'paused'; task.stage = 'paused'; }
+  } else if (['resume', 'resumed', 'running', 'started', 'steer', 'command_ack'].includes(type)) {
+    if (!cancelling && task.status !== 'paused') { task.status = 'running'; task.stage = 'running'; }
+    else if (type === 'resume' || type === 'resumed') { task.status = 'running'; task.stage = 'running'; }
+  } else if (['tool', 'tool_result', 'plan', 'todo', 'test', 'file_change', 'checkpoint', 'heartbeat', 'progress'].includes(type)) {
+    if (!cancelling && ['queued', 'waiting_input', 'waiting_approval'].includes(task.status) && !task.pendingQuestion && !task.pendingApproval) {
+      task.status = 'running';
+      task.stage = 'running';
+    }
   }
   if (ev.pendingQuestion === null) task.pendingQuestion = null;
   if (ev.pendingApproval === null) task.pendingApproval = null;
+  return ev;
 }
 
 /**
- * 批量事件落库：seq 去重（seenSeqs 持久化，截断保留最近 1000 个）、
- * 单批上限 MAX_EVENT_BATCH、存储上限 MAX_STORED_EVENTS（保留尾部）。
- * @returns {{accepted:number, duplicates:number}}
+ * 批量事件落库：seq 去重、单批上限、存储上限。
+ * 返回 ackCommandIds：事件带 commandId 即表示 runner/core 已采纳该指令。
+ * @returns {{accepted:number, duplicates:number, ackCommandIds:string[]}}
  */
 export function mergeEvents(task, incoming) {
   const list = (Array.isArray(incoming) ? incoming : [incoming]).filter((e) => e && typeof e === 'object').slice(0, MAX_EVENT_BATCH);
@@ -335,13 +479,20 @@ export function mergeEvents(task, incoming) {
   for (const e of task.events) if (e && e.seq != null) seen.add(e.seq);
   let accepted = 0;
   let duplicates = 0;
+  const ackCommandIds = [];
   for (const raw of list) {
+    const normalized = normalizeAgentEvent(raw);
+    if (normalized.commandId) ackCommandIds.push(normalized.commandId);
     if (raw.seq != null && seen.has(raw.seq)) { duplicates++; continue; }
     if (raw.seq != null) seen.add(raw.seq);
-    const ev = sanitizeDeep({ ...raw, type: String(raw.type || 'event').slice(0, 60), receivedAt: Date.now() });
+    const ev = sanitizeDeep({ ...normalized, receivedAt: Date.now() });
     if (raw.diff != null) ev.diff = sanitizeDeep(raw.diff, 0, 20000);
     const stored = JSON.stringify(ev).length > 32768
-      ? { seq: ev.seq, type: ev.type, stage: ev.stage, note: '（事件过大，已截断存储）', receivedAt: ev.receivedAt, truncated: true }
+      ? {
+          seq: ev.seq, ts: ev.ts, type: ev.type, stage: ev.stage, summary: ev.summary, note: ev.note,
+          tool: ev.tool, commandId: ev.commandId, usage: ev.usage, todos: ev.todos,
+          receivedAt: ev.receivedAt, truncated: true,
+        }
       : ev;
     task.events.push(stored);
     applyEventToTask(task, ev);
@@ -351,7 +502,7 @@ export function mergeEvents(task, incoming) {
   task.seenSeqs = [...seen].slice(-1000);
   task.heartbeatAt = Date.now();
   task.updatedAt = Date.now();
-  return { accepted, duplicates };
+  return { accepted, duplicates, ackCommandIds: [...new Set(ackCommandIds)] };
 }
 
 // ============ stalled / 公开视图 ============
@@ -365,7 +516,7 @@ export function isStalled(task, now = Date.now()) {
 }
 
 /** Agent 任务公开视图：绝不含 token / 模型 Key / CF 凭据 */
-export function publicAgentTask(task, now = Date.now()) {
+export function publicAgentTask(task, now = Date.now(), commands = null) {
   if (!task) return null;
   const stalled = isStalled(task, now);
   const usage = task.usage || { steps: 0, tokensUsed: 0 };
@@ -378,16 +529,24 @@ export function publicAgentTask(task, now = Date.now()) {
     status: stalled ? 'stalled' : task.status,
     rawStatus: task.status,
     stalled,
-    canResume: (stalled || task.status === 'failed') && !!task.checkpoint,
+    canResume: (stalled || task.status === 'failed' || task.status === 'stopped') && !!task.checkpoint,
     executor: task.executor || '',
     requestedExecutor: task.requestedExecutor || 'auto',
     stage: task.stage || task.status,
-    note: task.note || '',
+    note: task.note || (task.status === 'stopped' ? '任务已停止（可凭检查点续跑）' : task.status === 'done' ? '任务已完成' : task.status === 'failed' ? '任务失败' : ''),
+    stoppedReason: task.stoppedReason || '',
     userMessage: task.userMessage || '',
     requirementCard: task.requirementCard || null,
     todos: Array.isArray(task.todos) ? task.todos : [],
     events: Array.isArray(task.events)
-      ? task.events.slice(-50).map((e) => { const { diff, ...rest } = e || {}; return rest; })
+      ? task.events.slice(-50).map((e) => { const { diff, ...rest } = normalizeAgentEvent(e || {}); return rest; })
+      : [],
+    commands: Array.isArray(commands)
+      ? commands.slice(-20).map((c) => ({
+          id: c.id, type: c.type, text: c.text ? String(c.text).slice(0, 500) : '',
+          state: c.state || 'queued', createdAt: c.createdAt || null,
+          deliveredAt: c.deliveredAt || null, ackedAt: c.ackedAt || null,
+        }))
       : [],
     pendingQuestion: task.pendingQuestion || null,
     pendingApproval: task.pendingApproval || null,

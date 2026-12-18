@@ -202,6 +202,24 @@ export function formatTestResult(result, label = '测试') {
 }
 
 
+const ROUTE_FIELD_SEGMENTS = new Set([
+  'id', 'title', 'name', 'done', 'status', 'createdat', 'updatedat', 'text', 'content',
+  'value', 'count', 'total', 'time', 'date', 'type', 'data', 'result', 'error',
+]);
+
+/** 路由合理性过滤：排除 /api/ 这类前缀残片与 /title/done/createdAt 这类字段名拼接假路由 */
+export function isPlausibleRoute(p) {
+  const route = String(p || '').trim();
+  if (route === '/') return true;
+  if (!route.startsWith('/') || route.startsWith('//') || route.length > 60) return false;
+  if (route.endsWith('/')) return false; // startsWith 前缀残片，不是可探测完整路由
+  if (/[\s:'"`<>\\]/.test(route)) return false;
+  const segments = route.slice(1).split('/').filter(Boolean);
+  if (!segments.length) return false;
+  if (segments.every((seg) => ROUTE_FIELD_SEGMENTS.has(seg.toLowerCase()))) return false;
+  return segments.every((seg) => /^[A-Za-z0-9._~-]+$/.test(seg));
+}
+
 /** 从 Worker 代码中提取路由路径（用于智能冒烟测试），始终包含根路径 / */
 export function extractRoutes(code) {
   const routes = new Set(['/']);
@@ -209,7 +227,7 @@ export function extractRoutes(code) {
   let m;
   while ((m = re.exec(String(code || ''))) !== null) {
     const p = m[1];
-    if (p && p.startsWith('/') && p.length <= 40) routes.add(p);
+    if (isPlausibleRoute(p)) routes.add(p);
   }
   return [...routes].slice(0, 6);
 }

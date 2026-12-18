@@ -66,6 +66,8 @@ export function makeStore(kv) {
     },
 
     async deleteProject(id) {
+      const taskId = await this.getAgentTaskIndex(id).catch(() => null);
+      if (taskId) await this.deleteAgentCommands(taskId).catch(() => {});
       await kv.delete(`project:${id}`);
       await kv.delete(`agent_task:${id}`);
       const list = await this.listProjects();
@@ -127,7 +129,7 @@ export function makeStore(kv) {
      * 进行中至少覆盖 token 过期时间 + 1 天（stalled 后仍可 resume）。
      */
     async saveAgentTask(task) {
-      const terminal = ['done', 'failed', 'cancelled'].includes(task.status);
+      const terminal = ['done', 'failed', 'cancelled', 'stopped'].includes(task.status);
       let ttl = 7 * 24 * 3600;
       if (!terminal && task.tokenExpiresAt) {
         ttl = Math.max(4 * 3600, Math.ceil((task.tokenExpiresAt - Date.now()) / 1000) + 24 * 3600);
@@ -135,6 +137,103 @@ export function makeStore(kv) {
       }
       await this.saveTask(task, ttl);
       await this.setAgentTaskIndex(task.projectId, task.id);
+    },
+
+
+    // ============ Agent 指令通道（独立 KV key，防整条 task 并发覆盖吞指令） ============
+    // agent_cmd:{taskId}:{commandId} => {id,taskId,type,text?,state,createdAt,deliveredAt,ackedAt}
+    // state: queued（已发送）→ delivered（heartbeat 已下发）→ acked（core 已采纳）/ expired
+    // 每条指令独立 key：events/checkpoint/heartbeat 整条写 task 时不会覆盖指令。
+
+    agentCommandKey(taskId, commandId) {
+      return `agent_cmd:${taskId}:${commandId}`;
+    },
+
+    async putAgentCommand(taskId, command, ttl = 7 * 24 * 3600) {
+      const record = {
+        ...command,
+        taskId,
+        state: command.state || 'queued',
+        createdAt: command.createdAt || Date.now(),
+        deliveredAt: command.deliveredAt || null,
+        ackedAt: command.ackedAt || null,
+      };
+      await kv.put(this.agentCommandKey(taskId, record.id), JSON.stringify(record), { expirationTtl: ttl });
+      return record;
+    },
+
+    async listAgentCommands(taskId) {
+      if (!taskId || typeof kv.list !== 'function') return [];
+      const prefix = `agent_cmd:${taskId}:`;
+      const records = [];
+      let cursor;
+      do {
+        const page = await kv.list({ prefix, limit: 1000, ...(cursor ? { cursor } : {}) });
+        for (const key of page.keys || []) {
+          const raw = await kv.get(key.name, 'json');
+          if (raw && raw.id) records.push(raw);
+        }
+        cursor = page.list_complete ? null : page.cursor;
+      } while (cursor);
+      records.sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0));
+      return records;
+    },
+
+    async updateAgentCommand(taskId, commandId, patch, ttl = 7 * 24 * 3600) {
+      if (!taskId || !commandId) return null;
+      const key = this.agentCommandKey(taskId, commandId);
+      const raw = await kv.get(key, 'json');
+      if (!raw) return null;
+      const next = { ...raw, ...patch };
+      await kv.put(key, JSON.stringify(next), { expirationTtl: ttl });
+      return next;
+    },
+
+    /** heartbeat 下发：取未 ack/未过期指令并标记 delivered（不删除，ack 前可重发，core 按 id 去重） */
+    async deliverAgentCommands(taskId) {
+      const all = await this.listAgentCommands(taskId);
+      const pending = all.filter((c) => c.state === 'queued' || c.state === 'delivered');
+      const now = Date.now();
+      for (const cmd of pending) {
+        if (cmd.state !== 'delivered' || !cmd.deliveredAt) {
+          await this.updateAgentCommand(taskId, cmd.id, { state: 'delivered', deliveredAt: now });
+          cmd.state = 'delivered';
+          cmd.deliveredAt = now;
+        }
+      }
+      return pending;
+    },
+
+    async ackAgentCommands(taskId, commandIds) {
+      const ids = [...new Set((Array.isArray(commandIds) ? commandIds : []).map(String).filter(Boolean))];
+      const now = Date.now();
+      let acked = 0;
+      for (const id of ids) {
+        const raw = await kv.get(this.agentCommandKey(taskId, id), 'json');
+        if (raw && raw.state !== 'acked') {
+          await this.updateAgentCommand(taskId, id, { state: 'acked', ackedAt: now, deliveredAt: raw.deliveredAt || now });
+          acked++;
+        }
+      }
+      return acked;
+    },
+
+    async expireAgentCommands(taskId, predicate) {
+      const all = await this.listAgentCommands(taskId);
+      let count = 0;
+      for (const cmd of all) {
+        if ((cmd.state === 'queued' || cmd.state === 'delivered') && (!predicate || predicate(cmd))) {
+          await this.updateAgentCommand(taskId, cmd.id, { state: 'expired', expiredAt: Date.now() });
+          count++;
+        }
+      }
+      return count;
+    },
+
+    async deleteAgentCommands(taskId) {
+      const all = await this.listAgentCommands(taskId);
+      for (const cmd of all) await kv.delete(this.agentCommandKey(taskId, cmd.id));
+      return all.length;
     },
 
     /**

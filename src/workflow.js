@@ -2,7 +2,7 @@
  * V1 工作流：需求卡 / 计划清单 / 预览命名 / 静态检查 / 自动测试清单 / 差异摘要
  * 纯函数为主，便于本地单测；网络测试通过注入 fetchImpl 完成。
  */
-import { extractRoutes, detectProxyWorker } from './tools.js';
+import { extractRoutes, detectProxyWorker, isPlausibleRoute } from './tools.js';
 
 export const PLAN_STEPS = [
   { key: 'understand', label: '理解需求' },
@@ -41,7 +41,7 @@ function pickRoutesFromText(text) {
   let m;
   while ((m = re.exec(String(text || ''))) !== null) {
     const p = m[1].replace(/[，。；、）)]+$/, '');
-    if (p.length > 1 && p.length <= 40 && !p.startsWith('//')) routes.add(p);
+    if (isPlausibleRoute(p)) routes.add(p);
     if (routes.size >= 6) break;
   }
   return [...routes];
