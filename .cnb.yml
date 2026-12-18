@@ -28,6 +28,7 @@ main:
         image: node:22
         volumes:
           - /root/.npm:copy-on-write
+          - /root/.cache/ms-playwright:copy-on-write
       stages:
         # ===================== 步骤 1/3：准备环境 =====================
         - name: 1/3 准备环境（Node / 依赖）
@@ -40,11 +41,11 @@ main:
             apt-get update -qq >/dev/null 2>&1 || true
             apt-get install -y -qq curl gzip ca-certificates >/dev/null 2>&1 || true
             echo ">>> [2/3] 安装 undici（Clash 代理 ProxyAgent 依赖）..."
-            npm i undici --no-save --no-package-lock --silent >/dev/null 2>&1 || echo "  !! undici 安装失败（不影响直连模式）"
+            npm i undici@8.14.1 --no-save --no-package-lock --silent >/dev/null 2>&1 || echo "  !! undici 安装失败（不影响直连模式）"
             echo ">>> [3/4] 校验 undici..."
             node -e "try{require.resolve('undici');console.log('  undici 已安装 ✅')}catch(e){console.log('  undici 未安装（代理不可用，将直连）')}"
             echo ">>> [4/4] 安装 Playwright（人机验证页浏览器抓取，chromium 稍后按代理情况下载）..."
-            npm i playwright --no-save --no-package-lock --silent >/dev/null 2>&1 || echo "  !! playwright 安装失败（不影响直连/代理主流程）"
+            npm i playwright@1.66.1 --no-save --no-package-lock --silent >/dev/null 2>&1 || echo "  !! playwright 安装失败（不影响直连/代理主流程）"
             node -e "try{require.resolve('playwright');console.log('  playwright 已安装 ✅')}catch(e){console.log('  playwright 未安装（挑战页将无法浏览器抓取）')}"
             echo "---- 步骤 1/3 完成 ----"
 
@@ -98,7 +99,7 @@ main:
               echo "  节点数: $(grep -c '^  - name:' /tmp/clash-config.yaml) | 配置行数: $(wc -l < /tmp/clash-config.yaml)"
               mkdir -p /tmp/clash && cp /tmp/clash-config.yaml /tmp/clash/config.yaml
               /tmp/mihomo -d /tmp/clash >/tmp/clash.log 2>&1 &
-              sleep 10
+              for i in $(seq 1 20); do grep -q 'proxy listening at: 127.0.0.1:7890' /tmp/clash.log 2>/dev/null && break; sleep 1; done
               # 4) 验证监听（mihomo 日志为准 + Node TCP 测试；/proc/net/tcp 在 CNB 容器不可靠）
               echo ">>> [4/4] 验证代理监听..."
               PORT_OK=0
@@ -130,7 +131,7 @@ main:
               if ! node -e "const s=require('net').connect(7890,'127.0.0.1',()=>{process.exit(0)});s.on('error',()=>process.exit(1))" 2>/dev/null; then
                 echo ">>> 7890 未监听，重新启动 mihomo..."
                 /tmp/mihomo -d /tmp/clash >/tmp/clash.log 2>&1 &
-                sleep 6
+                for i in $(seq 1 15); do node -e "const s=require('net').connect(7890,'127.0.0.1',()=>process.exit(0));s.on('error',()=>process.exit(1))" 2>/dev/null && break; sleep 1; done
               fi
               if node -e "const s=require('net').connect(7890,'127.0.0.1',()=>{process.exit(0)});s.on('error',()=>process.exit(1))" 2>/dev/null; then
                 export CLASH_PROXY=http://127.0.0.1:7890

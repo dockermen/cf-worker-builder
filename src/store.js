@@ -53,6 +53,9 @@ export function makeStore(kv) {
         workerName: project.workerName,
         url: project.url || '',
         deployed: !!project.deployed,
+        previewUrl: (project.preview && project.preview.url) || '',
+        source: project.source || 'created',
+        agentStatus: project.agentStatus || null,
         updatedAt: project.updatedAt || Date.now(),
       };
       const idx = list.findIndex((p) => p.id === project.id);
@@ -64,6 +67,7 @@ export function makeStore(kv) {
 
     async deleteProject(id) {
       await kv.delete(`project:${id}`);
+      await kv.delete(`agent_task:${id}`);
       const list = await this.listProjects();
       await this.saveProjectList(list.filter((p) => p.id !== id));
     },
@@ -89,6 +93,71 @@ export function makeStore(kv) {
 
     async deleteTask(id) {
       await kv.delete(`task:${id}`);
+    },
+
+    // ============ Agent 任务协议 v2（索引 / 检查点 / 事件都在 task 记录内） ============
+    // agent_task:{projectId} => 最新 agent 任务 id（索引，TTL 7 天）
+    // task:{id}（mode:'agent'）额外含 protocol/budget/permissions/commands/events/
+    //   checkpoint/heartbeatAt/todos/pendingQuestion/pendingApproval/usage/diff 等
+
+    async getAgentTaskIndex(projectId) {
+      const raw = await kv.get(`agent_task:${projectId}`, 'json');
+      return (raw && raw.taskId) || null;
+    },
+
+    async setAgentTaskIndex(projectId, taskId, ttl = 7 * 24 * 3600) {
+      await kv.put(`agent_task:${projectId}`, JSON.stringify({ taskId, updatedAt: Date.now() }), { expirationTtl: ttl });
+    },
+
+    async clearAgentTaskIndex(projectId) {
+      await kv.delete(`agent_task:${projectId}`);
+    },
+
+    /** 取项目最新 agent 任务（索引指向的记录；校验 mode/projectId 防串扰） */
+    async getLatestAgentTask(projectId) {
+      const taskId = await this.getAgentTaskIndex(projectId);
+      if (!taskId) return null;
+      const task = await this.getTask(taskId);
+      if (!task || task.mode !== 'agent' || task.projectId !== projectId) return null;
+      return task;
+    },
+
+    /**
+     * 保存 agent 任务并刷新索引。TTL：终态保留 7 天（供查看/续跑失败任务），
+     * 进行中至少覆盖 token 过期时间 + 1 天（stalled 后仍可 resume）。
+     */
+    async saveAgentTask(task) {
+      const terminal = ['done', 'failed', 'cancelled'].includes(task.status);
+      let ttl = 7 * 24 * 3600;
+      if (!terminal && task.tokenExpiresAt) {
+        ttl = Math.max(4 * 3600, Math.ceil((task.tokenExpiresAt - Date.now()) / 1000) + 24 * 3600);
+        ttl = Math.min(ttl, 7 * 24 * 3600);
+      }
+      await this.saveTask(task, ttl);
+      await this.setAgentTaskIndex(task.projectId, task.id);
+    },
+
+    /**
+     * 记录执行器健康度（runnerVersion / lastSeenAt）到 settings.executorHealth。
+     * 节流：版本未变且 lastSeenAt 在 60 秒内则不写 KV，避免心跳写放大。
+     */
+    async recordExecutorHealth(executor, patch = {}) {
+      if (!['github', 'cnb'].includes(executor)) return false;
+      const settings = await this.getSettings();
+      const health = settings.executorHealth || {};
+      const prev = health[executor] || {};
+      const now = Date.now();
+      const versionChanged = patch.runnerVersion && patch.runnerVersion !== prev.runnerVersion;
+      if (!versionChanged && prev.lastSeenAt && now - prev.lastSeenAt < 60_000 && !patch.lastTaskAt) return false;
+      health[executor] = {
+        ...prev,
+        ...(patch.runnerVersion ? { runnerVersion: String(patch.runnerVersion) } : {}),
+        lastSeenAt: now,
+        ...(patch.lastTaskAt ? { lastTaskAt: patch.lastTaskAt } : {}),
+      };
+      settings.executorHealth = health;
+      await this.saveSettings(settings);
+      return true;
     },
 
     // ============ 对话进行中状态（用于页面切换后恢复提示） ============

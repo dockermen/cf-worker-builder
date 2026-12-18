@@ -175,3 +175,44 @@ export async function listWorkers(cfToken, accountId) {
     modifiedOn: w.modified_on || '',
   }));
 }
+
+/** 给 Worker 绑定自定义域名（预览用：同账号 workers.dev 互 fetch 会被 1042 拦截，自定义域名可正常探测） */
+export async function attachCustomDomain(cfToken, accountId, hostname, scriptName, zoneName, fetchImpl = fetch) {
+  const zres = await fetchImpl(
+    `https://api.cloudflare.com/client/v4/zones?name=${encodeURIComponent(zoneName)}`,
+    { headers: { Authorization: `Bearer ${cfToken}` } }
+  );
+  const zdata = await zres.json().catch(() => ({}));
+  const zoneId = zdata.result && zdata.result[0] && zdata.result[0].id;
+  if (!zoneId) throw new Error(`未找到域名区域 ${zoneName}`);
+  const res = await fetchImpl(
+    `https://api.cloudflare.com/client/v4/accounts/${accountId}/workers/domains`,
+    {
+      method: 'PUT',
+      headers: { Authorization: `Bearer ${cfToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ hostname, service: scriptName, zone_id: zoneId }),
+    }
+  );
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || !data.success) {
+    throw new Error(`绑定预览域名失败（${res.status}）：${JSON.stringify(data.errors || data).slice(0, 250)}`);
+  }
+  return data.result;
+}
+
+/** 删除某 Worker 的全部自定义域名绑定（删除项目时清理预览域名） */
+export async function removeWorkerDomains(cfToken, accountId, scriptName) {
+  const res = await fetch(
+    `https://api.cloudflare.com/client/v4/accounts/${accountId}/workers/domains`,
+    { headers: { Authorization: `Bearer ${cfToken}` } }
+  );
+  const data = await res.json().catch(() => ({}));
+  const mine = (data.result || []).filter((d) => d.service === scriptName);
+  for (const d of mine) {
+    await fetch(`https://api.cloudflare.com/client/v4/accounts/${accountId}/workers/domains/${d.id}`, {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${cfToken}` },
+    }).catch(() => {});
+  }
+  return mine.length;
+}

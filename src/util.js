@@ -90,7 +90,7 @@ export const DEFAULT_CODE = `export default {
  */
 export const MAX_VERSIONS = 20;
 
-export function pushVersion(project, note, url) {
+export function pushVersion(project, note, url, extra = {}) {
   const versions = project.versions || [];
   const v = project.nextVersion || 1;
   versions.push({
@@ -98,7 +98,8 @@ export function pushVersion(project, note, url) {
     code: project.code || '',
     note: note || `版本 ${v}`,
     url: url || project.url || '',
-    deployed: !!url,
+    deployed: extra.deployed !== undefined ? !!extra.deployed : !!url,
+    preview: !!extra.preview,
     tagged: false, // 打 tag 的版本永久保留，不受上限限制
     memory: project.memory ? JSON.parse(JSON.stringify(project.memory)) : null, // 快照当时的项目功能记忆
     createdAt: Date.now(),

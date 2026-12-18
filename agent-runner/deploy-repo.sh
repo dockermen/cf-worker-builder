@@ -15,7 +15,9 @@ if [ -n "$CLASH_PROXY" ]; then
   git config --global http.proxy "$CLASH_PROXY"
   git config --global https.proxy "$CLASH_PROXY"
 fi
-export CLOUDFLARE_API_TOKEN="$CF_TOKEN"
+# 凭据隔离：克隆/安装/构建阶段不注入 CF Token（第三方代码拿不到），仅部署步骤注入
+SAVED_CF_TOKEN="$CF_TOKEN"
+unset CF_TOKEN CLOUDFLARE_API_TOKEN
 export CLOUDFLARE_ACCOUNT_ID="$CF_ACCOUNT_ID"
 
 echo "========== [1/6] 克隆仓库 =========="
@@ -58,12 +60,12 @@ D1_ID=$(grep -o '"database_id"[[:space:]]*:[[:space:]]*"[^"]*"' "$CONFIG" | head
 if [ -n "$D1_NAME" ]; then
   if [ -z "$D1_ID" ] || echo "$D1_ID" | grep -qiE 'local-|^[a-f0-9]{8}-'; then
     echo "========== [5/6] 创建 D1 数据库（$D1_NAME） =========="
-    npx wrangler d1 create "$D1_NAME" >/tmp/d1-create.log 2>&1 || true
+    CLOUDFLARE_API_TOKEN="$SAVED_CF_TOKEN" npx wrangler d1 create "$D1_NAME" >/tmp/d1-create.log 2>&1 || true
     NEW_ID=$(grep -oE '[a-f0-9]{32}' /tmp/d1-create.log | head -1)
     if [ -n "$NEW_ID" ]; then
       sed -i.bak "s/\"database_id\"[[:space:]]*:[[:space:]]*\"[^\"]*\"/\"database_id\": \"$NEW_ID\"/" "$CONFIG" 2>/dev/null || true
       echo ">> D1 database_id 已更新: $NEW_ID"
-      npx wrangler d1 migrations apply "$D1_NAME" --remote >/dev/null 2>&1 || echo "  (migrations 失败，跳过)"
+      CLOUDFLARE_API_TOKEN="$SAVED_CF_TOKEN" npx wrangler d1 migrations apply "$D1_NAME" --remote >/dev/null 2>&1 || echo "  (migrations 失败，跳过)"
     else
       echo "  !! D1 创建失败或已存在（日志尾部）："
       tail -3 /tmp/d1-create.log 2>/dev/null || true
@@ -72,6 +74,7 @@ if [ -n "$D1_NAME" ]; then
 fi
 
 echo "========== [6/6] 部署 =========="
+export CLOUDFLARE_API_TOKEN="$SAVED_CF_TOKEN"
 # 优先使用项目自带 deploy 脚本（如 ternssh 的 npm run deploy），否则直接 wrangler deploy
 DEPLOY_SCRIPT=$(node -e "try{const p=require('./package.json');console.log(p.scripts&&p.scripts.deploy||'')}catch(e){console.log('')}")
 if [ -n "$DEPLOY_SCRIPT" ] && echo "$DEPLOY_SCRIPT" | grep -q 'wrangler'; then

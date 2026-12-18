@@ -28,7 +28,18 @@ import { login, checkAuth, changePassword } from './auth.js';
 import { extractHttpTest, extractAllHttpTests, executeHttpTest, formatTestResult, formatToolResult, extractRoutes, detectProxyWorker } from './tools.js';
 import { triggerCnbBuild } from './cnb.js';
 import { triggerGithubWorkflow } from './github.js';
-import { deployWorker, getAccountSubdomain, testCloudflareConnection, deleteWorker, fetchWorkerCode, listWorkers } from './deploy.js';
+import { deployWorker, getAccountSubdomain, testCloudflareConnection, deleteWorker, fetchWorkerCode, listWorkers, attachCustomDomain, removeWorkerDomains } from './deploy.js';
+import {
+  buildRequirementCard, makePlan, setPlanStep, finishPlan, previewWorkerName,
+  staticCheck, runPreviewTests, formatTestChecklist, diffSummary, formatDiffSummary,
+} from './workflow.js';
+import {
+  AGENT_PROTOCOL, MIN_RUNNER_VERSION, DEFAULT_AGENT_BUDGET, ACTIVE_AGENT_STATUSES, TERMINAL_AGENT_STATUSES,
+  MAX_CHECKPOINT_BYTES, normalizeBudget, normalizePermissions, planDispatch, makeTaskToken,
+  timingSafeEqualStr, extractTaskToken, extractRunnerVersion, verifyTaskSignature,
+  mergeEvents, applyEventToTask, isStalled, publicAgentTask, publicExecutorHealth,
+  publicModelCapability, normalizeFiles, deriveCodeFromFiles, sanitizeDeep,
+} from './agent-task.js';
 
 export default {
   async fetch(request, env, ctx) {
@@ -59,12 +70,57 @@ export default {
   },
 };
 
+/** 设置公开视图：脱敏密钥 + Agent 预算/模型能力/执行器健康度（不含任何密钥） */
+function publicSettings(settings) {
+  settings = settings || {};
+  return {
+    openaiBaseUrl: settings.openaiBaseUrl || '',
+    openaiModel: settings.openaiModel || '',
+    openaiApiType: settings.openaiApiType || 'chat',
+    openaiKeyMasked: maskKey(settings.openaiKey),
+    hasOpenAIKey: !!settings.openaiKey,
+    cfTokenMasked: maskKey(settings.cfToken),
+    hasCfToken: !!settings.cfToken,
+    cfAccountId: settings.cfAccountId || '',
+    cfSubdomain: settings.cfSubdomain || '',
+    cnbRepo: settings.cnbRepo || '',
+    cnbBranch: settings.cnbBranch || 'main',
+    cnbFallbackIp: settings.cnbFallbackIp || '',
+    hasCnbProxySub: !!settings.cnbProxySub,
+    cnbProxySubMasked: maskKey(settings.cnbProxySub),
+    cnbTokenMasked: maskKey(settings.cnbToken),
+    hasCnb: !!(settings.cnbRepo && settings.cnbToken),
+    ghEnabled: settings.ghEnabled !== false,
+    ghRepo: settings.ghRepo || '',
+    ghRef: settings.ghRef || 'main',
+    ghTokenMasked: maskKey(settings.ghToken),
+    hasGh: !!(settings.ghRepo && settings.ghToken),
+    executor: settings.executor || (settings.ghRepo && settings.ghToken ? 'github' : 'none'),
+    builderBaseUrl: settings.builderBaseUrl || DEFAULT_BUILDER_BASE_URL,
+    maxToolRounds: Number(settings.maxToolRounds) || 8,
+    // Agent V1
+    agentProtocol: AGENT_PROTOCOL,
+    minRunnerVersion: MIN_RUNNER_VERSION,
+    agentBudget: normalizeBudget(null, settings.agentBudget),
+    modelCapability: publicModelCapability(settings.modelCapability),
+    executorHealth: publicExecutorHealth(settings.executorHealth),
+  };
+}
+
 async function handleApi(request, url, env, store) {
   const { pathname } = url;
   const method = request.method;
+  let rawBodyCache = null;
+  const readRawBody = async () => {
+    if (rawBodyCache === null) {
+      try { rawBodyCache = await request.text(); } catch { rawBodyCache = ''; }
+    }
+    return rawBodyCache;
+  };
   const readBody = async () => {
+    const raw = await readRawBody();
     try {
-      return await request.json();
+      return raw ? JSON.parse(raw) : {};
     } catch {
       return {};
     }
@@ -95,34 +151,7 @@ async function handleApi(request, url, env, store) {
     const projects = await store.listProjects();
     const oauth = await store.getOAuth();
     return json({
-      settings: {
-        openaiBaseUrl: settings.openaiBaseUrl || '',
-        openaiModel: settings.openaiModel || '',
-        openaiApiType: settings.openaiApiType || 'chat',
-        openaiKeyMasked: maskKey(settings.openaiKey),
-        hasOpenAIKey: !!settings.openaiKey,
-        cfTokenMasked: maskKey(settings.cfToken),
-        hasCfToken: !!settings.cfToken,
-        cfAccountId: settings.cfAccountId || '',
-        cfSubdomain: settings.cfSubdomain || '',
-        cnbRepo: settings.cnbRepo || '',
-        cnbBranch: settings.cnbBranch || 'main',
-        cnbFallbackIp: settings.cnbFallbackIp || '',
-        cnbProxySub: settings.cnbProxySub || '',
-        cnbProxySubMasked: maskKey(settings.cnbProxySub),
-        cnbTokenMasked: maskKey(settings.cnbToken),
-        hasCnb: !!(settings.cnbRepo && settings.cnbToken),
-        // GitHub Actions
-        ghEnabled: settings.ghEnabled !== false,
-        ghRepo: settings.ghRepo || '',
-        ghRef: settings.ghRef || 'main',
-        ghTokenMasked: maskKey(settings.ghToken),
-        hasGh: !!(settings.ghRepo && settings.ghToken),
-        // 后台执行器选择：github / cnb / none（仅流式）
-        executor: settings.executor || (settings.ghRepo && settings.ghToken ? 'github' : 'none'),
-        builderBaseUrl: settings.builderBaseUrl || DEFAULT_BUILDER_BASE_URL,
-        maxToolRounds: Number(settings.maxToolRounds) || 8,
-      },
+      settings: publicSettings(settings),
       oauth: publicOAuth(oauth),
       projects,
     });
@@ -166,11 +195,22 @@ async function handleApi(request, url, env, store) {
     }
   }
 
+  // ============ 模型能力探测（tools 参数极短请求，结果存 settings.modelCapability） ============
+  if (pathname === '/api/model-capability' && method === 'POST') {
+    const settings = await store.getSettings();
+    if (!settings.openaiBaseUrl || !settings.openaiKey || !settings.openaiModel) {
+      return json({ error: '请先在「设置」中配置 OpenAI Base URL、Key 和模型' }, 400);
+    }
+    const cap = await probeModelCapability(store, settings);
+    return json({ ok: true, modelCapability: publicModelCapability(cap) });
+  }
+
   // ============ 设置（LLM + 手动 Cloudflare Token） ============
   if (pathname === '/api/settings' && method === 'POST') {
     const body = await readBody();
     const settings = await store.getSettings();
     const next = {
+      ...settings, // 保留系统维护字段（modelCapability/executorHealth/previewDomainSuffix 等），白名单字段在下方覆盖
       openaiBaseUrl: String(body.openaiBaseUrl || '').trim() || settings.openaiBaseUrl || '',
       openaiKey: String(body.openaiKey || '').trim() || settings.openaiKey || '',
       openaiModel: String(body.openaiModel || '').trim() || settings.openaiModel || '',
@@ -195,6 +235,11 @@ async function handleApi(request, url, env, store) {
       builderBaseUrl: String(body.builderBaseUrl || '').trim() || settings.builderBaseUrl || DEFAULT_BUILDER_BASE_URL,
       // Agent 工具循环轮数上限（2-30，默认 8；模型不再调用工具时自动提前结束）
       maxToolRounds: Math.min(30, Math.max(2, Number(body.maxToolRounds) || Number(settings.maxToolRounds) || 8)),
+      // Agent 预算默认值（40 步 / 30 分钟 / token 可配）；body 未传则保留现有值
+      agentBudget: normalizeBudget(body.agentBudget, settings.agentBudget),
+      // 系统维护字段：设置保存不得清掉，也不得由前端伪造
+      modelCapability: settings.modelCapability || null,
+      executorHealth: settings.executorHealth || {},
     };
 
     if (!next.openaiBaseUrl || !next.openaiKey || !next.openaiModel) {
@@ -216,32 +261,7 @@ async function handleApi(request, url, env, store) {
     return json({
       ok: true,
       cfTestError,
-      settings: {
-        openaiBaseUrl: next.openaiBaseUrl,
-        openaiModel: next.openaiModel,
-        openaiApiType: next.openaiApiType,
-        openaiKeyMasked: maskKey(next.openaiKey),
-        hasOpenAIKey: !!next.openaiKey,
-        cfTokenMasked: maskKey(next.cfToken),
-        hasCfToken: !!next.cfToken,
-        cfAccountId: next.cfAccountId,
-        cfSubdomain: next.cfSubdomain,
-        cnbRepo: next.cnbRepo,
-        cnbBranch: next.cnbBranch,
-        cnbFallbackIp: next.cnbFallbackIp,
-        cnbProxySub: next.cnbProxySub,
-        cnbProxySubMasked: maskKey(next.cnbProxySub),
-        cnbTokenMasked: maskKey(next.cnbToken),
-        hasCnb: !!(next.cnbRepo && next.cnbToken),
-        ghEnabled: next.ghEnabled !== false,
-        ghRepo: next.ghRepo,
-        ghRef: next.ghRef,
-        ghTokenMasked: maskKey(next.ghToken),
-        hasGh: !!(next.ghRepo && next.ghToken),
-        executor: next.executor,
-        builderBaseUrl: next.builderBaseUrl || DEFAULT_BUILDER_BASE_URL,
-        maxToolRounds: Number(next.maxToolRounds) || 8,
-      },
+      settings: publicSettings(next),
     });
   }
 
@@ -372,6 +392,10 @@ async function handleApi(request, url, env, store) {
           const cred = await getCredentials(store, await store.getSettings());
           const r = await deleteWorker(cred.token, cred.accountId, project.workerName);
           workerDeleted = r.deleted ? true : { skipped: 'not_found' };
+          try {
+            await removeWorkerDomains(cred.token, cred.accountId, previewWorkerName(project.workerName));
+            await deleteWorker(cred.token, cred.accountId, previewWorkerName(project.workerName));
+          } catch (_) { /* 预览不存在忽略 */ }
         } catch (e) {
           workerDeleted = { error: e.message };
         }
@@ -486,6 +510,10 @@ async function handleApi(request, url, env, store) {
 
     // POST：恢复版本（可选立即部署），同时恢复该版本对应的项目功能记忆
     const body = await readBody();
+    if (body.deploy && body.confirm !== true) {
+      const settings0 = await store.getSettings();
+      return json({ needsConfirm: true, confirmation: confirmationInfo(project, settings0, ver.code, `恢复版本 #${v} 并部署`) });
+    }
     project.code = ver.code;
     if (ver.memory) project.memory = JSON.parse(JSON.stringify(ver.memory));
     project.updatedAt = Date.now();
@@ -539,8 +567,26 @@ async function handleApi(request, url, env, store) {
     return json({ ok: true });
   }
 
+  // ============ Agent V1（协议 v2）：启动 / 查询 / 命令 / 续跑 ============
+  const agentStartMatch = pathname.match(/^\/api\/projects\/([^/]+)\/agent$/);
+  if (agentStartMatch && method === 'POST') {
+    return await agentStartAction(request, store, agentStartMatch[1]);
+  }
+  const agentTaskMatch = pathname.match(/^\/api\/projects\/([^/]+)\/agent-task$/);
+  if (agentTaskMatch && method === 'GET') {
+    return await agentTaskGetAction(store, agentTaskMatch[1]);
+  }
+  const agentCommandMatch = pathname.match(/^\/api\/projects\/([^/]+)\/agent-task\/command$/);
+  if (agentCommandMatch && method === 'POST') {
+    return await agentCommandAction(request, store, agentCommandMatch[1]);
+  }
+  const agentResumeMatch = pathname.match(/^\/api\/projects\/([^/]+)\/agent-task\/resume$/);
+  if (agentResumeMatch && method === 'POST') {
+    return await agentResumeAction(request, store, agentResumeMatch[1]);
+  }
+
   // ============ 项目子操作：chat / chat/stream / deploy / code / clear ============
-  const actionMatch = pathname.match(/^\/api\/projects\/([^/]+)\/(chat(?:\/stream|\/async)?|deploy|code|clear)$/);
+  const actionMatch = pathname.match(/^\/api\/projects\/([^/]+)\/(chat(?:\/stream|\/async)?|deploy-info|deploy|preview|code|clear)$/);
   if (actionMatch) {
     const id = actionMatch[1];
     const action = actionMatch[2];
@@ -554,8 +600,17 @@ async function handleApi(request, url, env, store) {
     if (action === 'chat/async' && method === 'POST') {
       return await asyncChatAction(request, store, id);
     }
+    if (action === 'deploy-info' && method === 'POST') {
+      const project = await store.getProject(id);
+      if (!project) return json({ error: '项目不存在' }, 404);
+      const settings = await store.getSettings();
+      return json({ confirmation: confirmationInfo(project, settings, project.code, '正式部署') });
+    }
     if (action === 'deploy' && method === 'POST') {
-      return await deployAction(store, id);
+      return await deployAction(request, store, id);
+    }
+    if (action === 'preview' && method === 'POST') {
+      return await previewAction(store, id);
     }
     if (action === 'code' && method === 'PUT') {
       const project = await store.getProject(id);
@@ -578,21 +633,559 @@ async function handleApi(request, url, env, store) {
     }
   }
 
-  // ============ CNB 外部执行器任务（runner 用任务 token 鉴权，不走访问密码） ============
-  const taskProgressMatch = pathname.match(/^\/api\/tasks\/([^/]+)\/progress$/);
-  if (taskProgressMatch && method === 'POST') {
-    return await taskProgressAction(store, taskProgressMatch[1], await readBody());
-  }
-  const taskResultMatch = pathname.match(/^\/api\/tasks\/([^/]+)\/result$/);
-  if (taskResultMatch && method === 'POST') {
-    return await taskResultAction(store, taskResultMatch[1], await readBody());
+  // ============ 外部执行器任务端点 v2（runner 用任务 token 鉴权，不走访问密码） ============
+  // 令牌：x-task-token / Authorization Bearer 优先，query/body 旧兼容；
+  // 若带 x-task-signature，校验 HMAC-SHA256(taskToken, rawBody) hex。
+  const taskSubMatch = pathname.match(/^\/api\/tasks\/([^/]+)\/(progress|result|events|checkpoint|heartbeat)$/);
+  if (taskSubMatch && method === 'POST') {
+    const rawBody = await readRawBody();
+    let body = {};
+    try { body = rawBody ? JSON.parse(rawBody) : {}; } catch { body = {}; }
+    const [, taskId, sub] = taskSubMatch;
+    if (sub === 'progress') return await taskProgressAction(request, store, taskId, url, body, rawBody);
+    if (sub === 'result') return await taskResultAction(request, store, taskId, url, body, rawBody);
+    if (sub === 'events') return await taskEventsAction(request, store, taskId, url, body, rawBody);
+    if (sub === 'checkpoint') return await taskCheckpointAction(request, store, taskId, url, body, rawBody);
+    if (sub === 'heartbeat') return await taskHeartbeatAction(request, store, taskId, url, body, rawBody);
   }
   const taskFetchMatch = pathname.match(/^\/api\/tasks\/([^/]+)$/);
   if (taskFetchMatch && method === 'GET') {
-    return await taskFetchAction(store, taskFetchMatch[1], url);
+    return await taskFetchAction(request, store, taskFetchMatch[1], url);
   }
 
   return json({ error: '接口不存在' }, 404);
+}
+
+/**
+ * 模型能力探测：带 tools 参数发一次极短请求（max_tokens 16、超时 10 秒），
+ * 判断当前模型/网关是否接受 function calling。只探一次，失败把 error 存入
+ * settings.modelCapability，不自动重试。结果不含密钥。
+ */
+async function probeModelCapability(store, settings) {
+  const base = normalizeBaseUrl(settings.openaiBaseUrl);
+  const isResponses = settings.openaiApiType === 'responses';
+  const tool = isResponses
+    ? { type: 'function', name: 'ping', description: 'ping', parameters: { type: 'object', properties: {} } }
+    : { type: 'function', function: { name: 'ping', description: 'ping', parameters: { type: 'object', properties: {} } } };
+  const url = isResponses ? `${base}/responses` : `${base}/chat/completions`;
+  const body = isResponses
+    ? { model: settings.openaiModel, input: 'ping', tools: [tool], max_output_tokens: 16, stream: false }
+    : {
+        model: settings.openaiModel,
+        messages: [{ role: 'user', content: 'ping' }],
+        tools: [tool],
+        tool_choice: 'auto',
+        max_tokens: 16,
+        stream: false,
+      };
+  const started = Date.now();
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 10000);
+  let cap;
+  try {
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${settings.openaiKey}` },
+      body: JSON.stringify(body),
+      signal: controller.signal,
+    });
+    const text = await res.text().catch(() => '');
+    let data = {};
+    try { data = text ? JSON.parse(text) : {}; } catch { data = {}; }
+    const toolCallReturned = isResponses
+      ? Array.isArray(data.output) && data.output.some((o) => o && o.type === 'function_call')
+      : !!(data.choices && data.choices[0] && data.choices[0].message && Array.isArray(data.choices[0].message.tool_calls) && data.choices[0].message.tool_calls.length);
+    cap = {
+      supportsTools: res.ok,
+      toolCallReturned,
+      model: settings.openaiModel,
+      apiType: isResponses ? 'responses' : 'chat',
+      checkedAt: Date.now(),
+      latencyMs: Date.now() - started,
+      error: res.ok ? null : `HTTP ${res.status}：${text.slice(0, 300)}`,
+    };
+  } catch (e) {
+    cap = {
+      supportsTools: false,
+      toolCallReturned: false,
+      model: settings.openaiModel,
+      apiType: isResponses ? 'responses' : 'chat',
+      checkedAt: Date.now(),
+      latencyMs: Date.now() - started,
+      error: e && e.name === 'AbortError' ? '探测超时（10 秒）' : String((e && e.message) || e).slice(0, 300),
+    };
+  } finally {
+    clearTimeout(timer);
+  }
+  const fresh = await store.getSettings();
+  fresh.modelCapability = cap;
+  await store.saveSettings(fresh);
+  return cap;
+}
+
+// ============ Agent V1（协议 v2） ============
+
+/** 解析 CF 凭据快照；不可用时返回 null（Agent 仍可改代码，只是不能自动预览） */
+async function resolveCfSnapshot(store, settings) {
+  try {
+    const cred = await getCredentials(store, settings);
+    const cf = { token: cred.token, accountId: cred.accountId };
+    if (!settings.cfSubdomain) {
+      try {
+        const r = await getAccountSubdomain(cf.token, cf.accountId);
+        settings.cfSubdomain = r.subdomain || r;
+        await store.saveSettings(settings);
+      } catch (_) { /* 子域探测失败不阻塞派发 */ }
+    }
+    cf.subdomain = settings.cfSubdomain || '';
+    return cf;
+  } catch (_) {
+    return null;
+  }
+}
+
+function agentSettingsSnapshot(settings) {
+  return {
+    openaiBaseUrl: settings.openaiBaseUrl,
+    openaiKey: settings.openaiKey,
+    openaiModel: settings.openaiModel,
+    openaiApiType: settings.openaiApiType || 'chat',
+    maxToolRounds: Number(settings.maxToolRounds) || 8,
+    modelCapability: publicModelCapability(settings.modelCapability),
+  };
+}
+
+function agentProjectSnapshot(project) {
+  return {
+    id: project.id,
+    name: project.name,
+    workerName: project.workerName,
+    code: project.code || '',
+    files: project.files || null,
+    repo: project.repo || null,
+  };
+}
+
+/** 同步 chat-status（前端旧轮询兼容）：Agent 进行中统一 status:'running'，stage 区分等待态 */
+async function syncAgentChatStatus(store, task) {
+  await store.setChatStatus(task.projectId, {
+    status: 'running',
+    mode: 'agent',
+    executor: task.executor || '',
+    taskId: task.id,
+    startedAt: task.createdAt,
+    stage: task.stage || task.status,
+    round: (task.usage && task.usage.steps) || 0,
+    note: task.note || 'Agent 执行中…',
+    updatedAt: Date.now(),
+  });
+}
+
+/** 终态后抹除任务内密钥快照（token 保留以便重复回调幂等应答，payload 已下发不可再拉） */
+function scrubTaskSecrets(task) {
+  task.settings = {
+    openaiModel: (task.settings && task.settings.openaiModel) || '',
+    openaiApiType: (task.settings && task.settings.openaiApiType) || 'chat',
+  };
+  task.cf = null;
+  task.messages = [];
+}
+
+/**
+ * 按计划派发到执行器：auto 触发失败自动切换另一已配置执行器；
+ * 手动指定不切换。版本过旧候选已在 planDispatch 阶段拦截。
+ */
+async function dispatchAgentTask(store, settings, task, plan) {
+  const baseUrl = String(settings.builderBaseUrl || DEFAULT_BUILDER_BASE_URL).replace(/\/+$/, '');
+  const errors = [];
+  for (const executor of plan.candidates) {
+    const now = Date.now();
+    task.executor = executor;
+    task.status = 'queued';
+    task.stage = 'queued';
+    task.dispatchedAt = now;
+    task.deadlineAt = now + (task.budget ? task.budget.maxDurationMs : DEFAULT_AGENT_BUDGET.maxDurationMs);
+    task.tokenExpiresAt = Math.max(task.tokenExpiresAt || 0, task.deadlineAt + 30 * 60 * 1000);
+    task.updatedAt = now;
+    await store.saveAgentTask(task);
+    try {
+      if (executor === 'github') {
+        await triggerGithubWorkflow({
+          repo: settings.ghRepo,
+          token: settings.ghToken,
+          ref: settings.ghRef || 'main',
+          taskId: task.id,
+          taskToken: task.token,
+          baseUrl,
+        });
+        task.ghRunUrl = `https://github.com/${settings.ghRepo}/actions`;
+        task.note = `Agent 任务已提交到 GitHub Actions（${settings.ghRepo}），排队等待执行…`;
+      } else {
+        const r = await triggerCnbBuild({
+          repo: settings.cnbRepo,
+          token: settings.cnbToken,
+          branch: settings.cnbBranch || 'main',
+          taskId: task.id,
+          taskToken: task.token,
+          baseUrl,
+          fallbackIp: settings.cnbFallbackIp || '',
+          proxySub: settings.cnbProxySub || '',
+        });
+        task.cnbSn = r.sn || '';
+        task.buildLogUrl = r.buildLogUrl || '';
+        task.note = `Agent 任务已提交到 CNB 云构建（${settings.cnbRepo}${task.cnbSn ? ` SN ${task.cnbSn}` : ''}），排队等待执行…`;
+      }
+      task.updatedAt = Date.now();
+      await store.saveAgentTask(task);
+      await store.recordExecutorHealth(executor, { lastTaskAt: Date.now() });
+      const switched = executor !== plan.order[0];
+      const reasons = [];
+      if (errors.length) reasons.push(`首选执行器触发失败已自动切换（${errors.join('；')}）`);
+      if (plan.blocked.length) reasons.push(`执行器 ${plan.blocked.map((b) => `${b.executor} runner ${b.runnerVersion}`).join('、')} 版本过旧已跳过`);
+      return { ok: true, executor, executorSwitched: switched, switchReason: reasons.join('；') };
+    } catch (e) {
+      errors.push(`${executor}：${e.message}`);
+      if (plan.requested !== 'auto') break; // 手动指定不切换
+    }
+  }
+  return { ok: false, error: errors.join('；') || '派发失败', errors };
+}
+
+/** 派发失败收尾：任务标记 failed（保留记录供查看），历史留痕，清 chat-status */
+async function failAgentDispatch(store, project, task, errorMessage) {
+  task.status = 'failed';
+  task.stage = 'failed';
+  task.error = String(errorMessage || '派发失败').slice(0, 1000);
+  task.finishedAt = Date.now();
+  task.updatedAt = Date.now();
+  scrubTaskSecrets(task);
+  await store.saveAgentTask(task);
+  project.agentStatus = 'failed';
+  project.history.push({ role: 'system', content: `⚠️ Agent 任务派发失败：${task.error.slice(0, 500)}` });
+  project.updatedAt = Date.now();
+  await store.saveProject(project);
+  await store.clearChatStatus(project.id);
+}
+
+/**
+ * POST /api/projects/:id/agent —— 启动 Agent 任务（同项目串行）
+ * body: { message, executor?:'auto'|'github'|'cnb', budget?, permissions? }
+ */
+async function agentStartAction(request, store, id) {
+  const project = await store.getProject(id);
+  if (!project) return json({ error: '项目不存在' }, 404);
+  const body = await request.json().catch(() => ({}));
+  const message = String(body.message || '').trim();
+  if (!message) return json({ error: '消息不能为空' }, 400);
+
+  const settings = await store.getSettings();
+  if (!settings.openaiBaseUrl || !settings.openaiKey || !settings.openaiModel) {
+    return json({ error: '请先在「设置」中配置 OpenAI Base URL、Key 和模型' }, 400);
+  }
+  // 执行器选择 + 版本握手（拦截时不建任务、不写历史）
+  const plan = planDispatch(settings, project, body.executor);
+  if (plan.error) return json({ error: plan.error.message, code: plan.error.code }, plan.error.status);
+
+  // 同项目串行：已有进行中 Agent 任务或 chat-status running 一律 409
+  const latest = await store.getLatestAgentTask(id);
+  if (latest && ACTIVE_AGENT_STATUSES.includes(latest.status)) {
+    return json(
+      {
+        error: isStalled(latest)
+          ? '该项目已有 Agent 任务疑似卡住（心跳超时），请先续跑或取消后再新建'
+          : '该项目已有 Agent 任务在执行中，请等待完成或先取消',
+        code: 'AGENT_TASK_RUNNING',
+        task: publicAgentTask(latest),
+      },
+      409
+    );
+  }
+  const chatStatus = await store.getChatStatus(id);
+  if (chatStatus && chatStatus.status === 'running') {
+    return json({ error: '该项目已有后台任务在执行中，请等待完成后再启动 Agent', code: 'TASK_RUNNING' }, 409);
+  }
+
+  const budget = normalizeBudget(body.budget, settings.agentBudget);
+  const permissions = normalizePermissions(body.permissions);
+  const cf = await resolveCfSnapshot(store, settings);
+
+  // 用户消息立即持久化（重试去重）+ 需求卡
+  const lastMsg = project.history[project.history.length - 1];
+  if (lastMsg && lastMsg.role === 'user' && lastMsg.content === message) project.history.pop();
+  project.history.push({ role: 'user', content: message });
+  const requirementCard = buildRequirementCard(message, project);
+  project.workflow = { requirementCard, plan: makePlan('generate'), updatedAt: Date.now() };
+  project.agentStatus = 'running';
+  project.updatedAt = Date.now();
+  await store.saveProject(project);
+  await maybeCompact(store, settings, project);
+
+  const now = Date.now();
+  const task = {
+    id: crypto.randomUUID(),
+    projectId: id,
+    token: makeTaskToken(),
+    tokenExpiresAt: now + budget.maxDurationMs + 30 * 60 * 1000,
+    mode: 'agent',
+    protocol: AGENT_PROTOCOL,
+    minRunnerVersion: MIN_RUNNER_VERSION,
+    executor: '',
+    requestedExecutor: plan.requested,
+    status: 'queued',
+    stage: 'queued',
+    note: '正在派发 Agent 任务…',
+    createdAt: now,
+    updatedAt: now,
+    dispatchedAt: null,
+    fetchedAt: null,
+    heartbeatAt: now,
+    runnerVersion: '',
+    degraded: false,
+    userMessage: message,
+    requirementCard,
+    project: agentProjectSnapshot(project),
+    workerName: project.workerName,
+    url: project.url || '',
+    messages: buildMessages(project),
+    settings: agentSettingsSnapshot(settings),
+    cf,
+    budget,
+    permissions,
+    checkpoint: null,
+    checkpointAt: null,
+    commands: [],
+    events: [],
+    seenSeqs: [],
+    todos: [],
+    pendingQuestion: null,
+    pendingApproval: null,
+    usage: { steps: 0, tokensUsed: 0 },
+    diff: null,
+    changedFiles: [],
+    previewUrl: '',
+    tests: null,
+    error: '',
+    resumeCount: 0,
+    autoDeploy: false, // 正式部署必须确认，旧 runner 读此字段也不会直上生产
+    autoPreview: permissions.autoPreview && !!cf,
+    previewDomainSuffix: settings.previewDomainSuffix || 'logg.click',
+    maxToolRounds: Number(settings.maxToolRounds) || 8,
+    ghRunUrl: '',
+    cnbSn: '',
+    buildLogUrl: '',
+    deadlineAt: now + budget.maxDurationMs,
+    finishedAt: null,
+  };
+  await store.saveAgentTask(task);
+
+  const dispatch = await dispatchAgentTask(store, settings, task, plan);
+  if (!dispatch.ok) {
+    await failAgentDispatch(store, project, task, dispatch.error);
+    return json({ error: dispatch.error, code: 'DISPATCH_FAILED', task: publicAgentTask(task) }, 502);
+  }
+  await syncAgentChatStatus(store, task);
+  return json({
+    ok: true,
+    taskId: task.id,
+    status: task.status,
+    executor: dispatch.executor,
+    requestedExecutor: plan.requested,
+    executorSwitched: dispatch.executorSwitched,
+    switchReason: dispatch.switchReason || '',
+    blockedExecutors: plan.blocked,
+    cfAvailable: !!cf,
+    task: publicAgentTask(task),
+  });
+}
+
+/** GET /api/projects/:id/agent-task —— 最新 Agent 任务公开视图（无密钥） */
+async function agentTaskGetAction(store, id) {
+  const project = await store.getProject(id);
+  if (!project) return json({ error: '项目不存在' }, 404);
+  const task = await store.getLatestAgentTask(id);
+  return json({ task: publicAgentTask(task) });
+}
+
+/**
+ * POST /api/projects/:id/agent-task/command
+ * body: { type:'pause'|'resume'|'cancel'|'steer'|'answer'|'approve'|'reject', text?, questionId?, approvalId? }
+ * 命令入队，由 runner 下一次 heartbeat 取走；状态先行更新供前端展示。
+ */
+async function agentCommandAction(request, store, id) {
+  const project = await store.getProject(id);
+  if (!project) return json({ error: '项目不存在' }, 404);
+  const body = await request.json().catch(() => ({}));
+  const type = String(body.type || '');
+  if (!['pause', 'resume', 'cancel', 'steer', 'answer', 'approve', 'reject'].includes(type)) {
+    return json({ error: '命令类型不合法（pause/resume/cancel/steer/answer/approve/reject）' }, 400);
+  }
+  const task = await store.getLatestAgentTask(id);
+  if (!task) return json({ error: '该项目暂无 Agent 任务' }, 404);
+  if (TERMINAL_AGENT_STATUSES.includes(task.status)) {
+    return json({ error: `Agent 任务已结束（${task.status}），无法再下发命令`, code: 'TASK_FINISHED', task: publicAgentTask(task) }, 409);
+  }
+  const text = String(body.text != null ? body.text : body.answer || '').trim();
+  if ((type === 'steer' || type === 'answer') && !text) {
+    return json({ error: type === 'steer' ? 'steer 需要 text 指导内容' : 'answer 需要 text 回答内容' }, 400);
+  }
+  if (type === 'answer' && body.questionId && task.pendingQuestion && task.pendingQuestion.questionId && body.questionId !== task.pendingQuestion.questionId) {
+    return json({ error: '待回答的问题已变化，请刷新后重试', code: 'QUESTION_CHANGED', task: publicAgentTask(task) }, 409);
+  }
+  if ((type === 'approve' || type === 'reject') && body.approvalId && task.pendingApproval && task.pendingApproval.approvalId && body.approvalId !== task.pendingApproval.approvalId) {
+    return json({ error: '待确认的操作已变化，请刷新后重试', code: 'APPROVAL_CHANGED', task: publicAgentTask(task) }, 409);
+  }
+
+  const command = {
+    id: crypto.randomUUID(),
+    type,
+    ...(text ? { text: text.slice(0, 4000) } : {}),
+    ...(body.questionId ? { questionId: String(body.questionId) } : {}),
+    ...(body.approvalId ? { approvalId: String(body.approvalId) } : {}),
+    createdAt: Date.now(),
+  };
+  task.commands = [...(Array.isArray(task.commands) ? task.commands : []), command].slice(-50);
+
+  // cancel 且 runner 尚未拉取或已心跳超时：直接终结，不等 runner 确认
+  if (type === 'cancel' && (!task.fetchedAt || isStalled(task))) {
+    await finalizeCancelledAgentTask(store, project, task, '🛑 Agent 任务已取消');
+    return json({ ok: true, command, immediate: true, task: publicAgentTask(task) });
+  }
+
+  if (type === 'pause' && ['running', 'waiting_input', 'waiting_approval', 'queued'].includes(task.status)) {
+    task.status = 'paused';
+    task.stage = 'paused';
+    task.note = '已请求暂停…';
+  } else if (type === 'resume' && task.status === 'paused') {
+    task.status = 'running';
+    task.stage = 'running';
+    task.note = '已请求继续执行…';
+  } else if (type === 'cancel') {
+    task.status = 'cancelling';
+    task.stage = 'cancelling';
+    task.note = '已请求取消，等待执行器确认…';
+  } else if (type === 'answer') {
+    task.pendingQuestion = null;
+    if (task.status === 'waiting_input') { task.status = 'running'; task.stage = 'running'; }
+    task.note = '已回答，Agent 继续执行…';
+  } else if (type === 'approve' || type === 'reject') {
+    task.pendingApproval = null;
+    if (task.status === 'waiting_approval') { task.status = 'running'; task.stage = 'running'; }
+    task.note = type === 'approve' ? '已批准，Agent 继续执行…' : '已拒绝该操作，Agent 继续执行…';
+  } else if (type === 'steer') {
+    task.note = '已发送指导，Agent 将在下一步采纳…';
+  }
+  task.updatedAt = Date.now();
+  await store.saveAgentTask(task);
+  await syncAgentChatStatus(store, task);
+  return json({ ok: true, command, task: publicAgentTask(task) });
+}
+
+/** 取消终结（命令即时取消 / runner 上报 cancelled 事件共用） */
+async function finalizeCancelledAgentTask(store, project, task, historyNote) {
+  task.status = 'cancelled';
+  task.stage = 'cancelled';
+  task.error = '';
+  task.pendingQuestion = null;
+  task.pendingApproval = null;
+  task.commands = [];
+  task.finishedAt = Date.now();
+  task.updatedAt = Date.now();
+  scrubTaskSecrets(task);
+  await store.saveAgentTask(task);
+  const proj = project || (await store.getProject(task.projectId));
+  if (proj) {
+    proj.agentStatus = 'cancelled';
+    proj.agentLastRun = {
+      taskId: task.id, executor: task.executor || '', status: 'cancelled',
+      finishedAt: task.finishedAt, steps: (task.usage && task.usage.steps) || 0,
+      tokensUsed: (task.usage && task.usage.tokensUsed) || 0,
+      changedFiles: task.changedFiles || [], previewUrl: task.previewUrl || '',
+      degraded: !!task.degraded, error: '',
+    };
+    if (historyNote) proj.history.push({ role: 'system', content: historyNote });
+    proj.updatedAt = Date.now();
+    await store.saveProject(proj);
+  }
+  await store.clearChatStatus(task.projectId);
+}
+
+/**
+ * POST /api/projects/:id/agent-task/resume —— stalled/failed 且有 checkpoint 时换新 token 重新派发
+ * body: { executor?:'auto'|'github'|'cnb' }（可换执行器）
+ */
+async function agentResumeAction(request, store, id) {
+  const project = await store.getProject(id);
+  if (!project) return json({ error: '项目不存在' }, 404);
+  const body = await request.json().catch(() => ({}));
+  const task = await store.getLatestAgentTask(id);
+  if (!task) return json({ error: '该项目暂无 Agent 任务' }, 404);
+  const stalled = isStalled(task);
+  if (!stalled && task.status !== 'failed') {
+    return json({ error: `当前任务状态 ${task.status} 不可续跑（仅心跳超时 stalled 或 failed 可续跑）`, code: 'NOT_RESUMABLE', task: publicAgentTask(task) }, 409);
+  }
+  if (!task.checkpoint) {
+    return json({ error: '该任务没有检查点（checkpoint），无法续跑，请新建 Agent 任务', code: 'NO_CHECKPOINT', task: publicAgentTask(task) }, 409);
+  }
+  const chatStatus = await store.getChatStatus(id);
+  if (chatStatus && chatStatus.status === 'running' && chatStatus.taskId && chatStatus.taskId !== task.id) {
+    return json({ error: '该项目已有其它后台任务在执行中', code: 'TASK_RUNNING' }, 409);
+  }
+  const settings = await store.getSettings();
+  if (!settings.openaiBaseUrl || !settings.openaiKey || !settings.openaiModel) {
+    return json({ error: '请先在「设置」中配置 OpenAI Base URL、Key 和模型' }, 400);
+  }
+  const plan = planDispatch(settings, project, body.executor);
+  if (plan.error) return json({ error: plan.error.message, code: plan.error.code }, plan.error.status);
+
+  // 换新 token + 刷新快照（旧 token 立即失效）；checkpoint 原样带回 runner
+  const cf = await resolveCfSnapshot(store, settings);
+  task.token = makeTaskToken();
+  task.fetchedAt = null;
+  task.runnerVersion = '';
+  task.heartbeatAt = Date.now();
+  task.status = 'queued';
+  task.stage = 'queued';
+  task.error = '';
+  task.finishedAt = null;
+  task.degraded = false;
+  task.commands = (Array.isArray(task.commands) ? task.commands : []).filter((c) => ['steer', 'answer', 'approve', 'reject'].includes(c.type));
+  task.pendingQuestion = null;
+  task.pendingApproval = null;
+  task.resumeCount = (task.resumeCount || 0) + 1;
+  task.requestedExecutor = plan.requested;
+  task.settings = agentSettingsSnapshot(settings);
+  task.cf = cf;
+  task.project = agentProjectSnapshot(project);
+  task.messages = buildMessages(project);
+  task.autoPreview = !!(task.permissions && task.permissions.autoPreview) && !!cf;
+  task.events = [...(Array.isArray(task.events) ? task.events : []), { type: 'resumed', note: `续跑派发（第 ${task.resumeCount} 次）`, receivedAt: Date.now() }].slice(-500);
+  task.note = '正在重新派发续跑任务…';
+  task.updatedAt = Date.now();
+  await store.saveAgentTask(task);
+
+  project.agentStatus = 'running';
+  project.history.push({ role: 'system', content: `🔁 Agent 任务续跑派发（第 ${task.resumeCount} 次，携带检查点）` });
+  project.updatedAt = Date.now();
+  await store.saveProject(project);
+
+  const dispatch = await dispatchAgentTask(store, settings, task, plan);
+  if (!dispatch.ok) {
+    await failAgentDispatch(store, project, task, dispatch.error);
+    return json({ error: dispatch.error, code: 'DISPATCH_FAILED', task: publicAgentTask(task) }, 502);
+  }
+  await syncAgentChatStatus(store, task);
+  return json({
+    ok: true,
+    taskId: task.id,
+    status: task.status,
+    executor: dispatch.executor,
+    requestedExecutor: plan.requested,
+    executorSwitched: dispatch.executorSwitched,
+    switchReason: dispatch.switchReason || '',
+    blockedExecutors: plan.blocked,
+    resumeCount: task.resumeCount,
+    task: publicAgentTask(task),
+  });
 }
 
 /**
@@ -627,12 +1220,19 @@ async function asyncChatAction(request, store, id) {
     return json({ error: '已选择 CNB，但未配置仓库路径或 Token（设置 → ④ 后台执行器）' }, 400);
   }
 
+  // 同项目串行：Agent 任务进行中时不允许再起后台对话任务
+  const runningAgent = await store.getLatestAgentTask(id);
+  if (runningAgent && ACTIVE_AGENT_STATUSES.includes(runningAgent.status)) {
+    return json({ error: '该项目已有 Agent 任务在执行中，请等待完成或先取消', code: 'AGENT_TASK_RUNNING', task: publicAgentTask(runningAgent) }, 409);
+  }
+
   // 用户消息立即持久化（重试去重；即使后续失败，切换页面后记录也不丢失）
   const lastMsg = project.history[project.history.length - 1];
   if (lastMsg && lastMsg.role === 'user' && lastMsg.content === message) {
     project.history.pop();
   }
   project.history.push({ role: 'user', content: message });
+  project.workflow = { requirementCard: buildRequirementCard(message, project), plan: makePlan('generate'), updatedAt: Date.now() };
   project.updatedAt = Date.now();
   await store.saveProject(project);
 
@@ -664,7 +1264,9 @@ async function asyncChatAction(request, store, id) {
     token: taskToken,
     executor,
     createdAt: Date.now(),
-    autoDeploy: body.autoDeploy !== false,
+    autoDeploy: false, // V1 预览优先：旧 runner 读此字段也不会直上生产
+    autoPreview: body.autoPreview !== undefined ? body.autoPreview !== false : body.autoDeploy !== false,
+    requirementCard: project.workflow.requirementCard,
     userMessage: message,
     workerName: project.workerName,
     url: project.url || '',
@@ -750,19 +1352,120 @@ async function asyncChatAction(request, store, id) {
   return json({ ok: true, taskId, status: 'queued' });
 }
 
-/** CNB runner 拉取任务（一次性 token 鉴权） */
-async function taskFetchAction(store, taskId, url) {
-  const token = url.searchParams.get('token') || '';
+/**
+ * 任务端点鉴权（协议 v2）：
+ * - 令牌：x-task-token / Authorization Bearer 优先，query/body 旧兼容
+ * - 若带 x-task-signature，校验 HMAC-SHA256(taskToken, rawBody) hex，不符 401
+ * - token 过期（仅 Agent 任务且未终态）返回 410
+ * @returns {{task:object}|{response:Response}}
+ */
+async function authenticateTask(store, taskId, request, url, body, rawBody) {
   const task = await store.getTask(taskId);
-  if (!task || !task.token || task.token !== token) {
-    return json({ error: '任务不存在或令牌无效' }, 404);
+  if (!task || !task.token) return { response: json({ error: '任务不存在或令牌无效' }, 404) };
+  const token = extractTaskToken(request, url, body);
+  if (!timingSafeEqualStr(token, task.token)) {
+    return { response: json({ error: '任务不存在或令牌无效' }, 404) };
   }
-  await store.touchTask(taskId);
-  return json({
+  const signature = request.headers.get('x-task-signature');
+  if (signature && !(await verifyTaskSignature(task.token, rawBody || '', signature))) {
+    return { response: json({ error: '回调签名校验失败', code: 'BAD_SIGNATURE' }, 401) };
+  }
+  if (task.tokenExpiresAt && Date.now() > task.tokenExpiresAt && !TERMINAL_AGENT_STATUSES.includes(task.status)) {
+    return { response: json({ error: '任务令牌已过期，请通过续跑换新令牌', code: 'TOKEN_EXPIRED' }, 410) };
+  }
+  return { task };
+}
+
+/** 记录 runner 版本到任务 + settings.executorHealth（节流写） */
+async function noteRunnerSeen(store, task, request, url, body) {
+  const v = extractRunnerVersion(request, url, body);
+  if (v) task.runnerVersion = v;
+  if (task.executor) {
+    await store.recordExecutorHealth(task.executor, { runnerVersion: v || undefined });
+  }
+  return v;
+}
+
+/** Agent 任务 payload v2（首次拉取下发，含密钥快照；重复拉取不再下发） */
+function buildAgentPayload(task) {
+  return {
     taskId: task.id,
+    mode: 'agent',
+    protocol: AGENT_PROTOCOL,
+    minRunnerVersion: MIN_RUNNER_VERSION,
+    executor: task.executor || '',
+    project: task.project,
+    userMessage: task.userMessage,
+    requirementCard: task.requirementCard || null,
+    settings: task.settings,
+    cf: task.cf,
+    budget: task.budget,
+    permissions: task.permissions,
+    checkpoint: task.checkpoint || null,
+    previewDomainSuffix: task.previewDomainSuffix || 'logg.click',
+    // 兼容字段（旧 runner / 上下文）
     workerName: task.workerName,
     url: task.url,
-    autoDeploy: task.autoDeploy,
+    messages: task.messages,
+    autoDeploy: false,
+    autoPreview: task.autoPreview !== false,
+    maxToolRounds: Number(task.maxToolRounds) || 8,
+    deadlineAt: task.deadlineAt || null,
+    heartbeatIntervalMs: 15000,
+    endpoints: {
+      events: `/api/tasks/${task.id}/events`,
+      checkpoint: `/api/tasks/${task.id}/checkpoint`,
+      heartbeat: `/api/tasks/${task.id}/heartbeat`,
+      progress: `/api/tasks/${task.id}/progress`,
+      result: `/api/tasks/${task.id}/result`,
+    },
+  };
+}
+
+/**
+ * runner 拉取任务：
+ * - Agent 任务首次拉取返回完整 payload 并记 fetchedAt+runnerVersion；
+ *   重复拉取返回 410 不再下发密钥（续跑走 /agent-task/resume 换 token）
+ * - 旧任务保持原行为（可重复拉取，query token 兼容）
+ */
+async function taskFetchAction(request, store, taskId, url) {
+  const { task, response } = await authenticateTask(store, taskId, request, url, null, '');
+  if (response) return response;
+
+  if (task.mode === 'agent') {
+    if (task.status === 'cancelled') {
+      return json({ error: '任务已被取消', code: 'TASK_CANCELLED' }, 410);
+    }
+    if (TERMINAL_AGENT_STATUSES.includes(task.status)) {
+      return json({ error: '任务已结束', code: 'ALREADY_FINISHED' }, 410);
+    }
+    if (task.fetchedAt) {
+      return json({ error: '任务 payload 已下发，不再重复下发密钥；如需续跑请走 resume 换新令牌', code: 'ALREADY_FETCHED' }, 410);
+    }
+    task.fetchedAt = Date.now();
+    task.heartbeatAt = Date.now();
+    if (task.status === 'queued') task.status = 'running';
+    if (task.stage === 'queued') task.stage = 'running';
+    task.note = 'Agent 执行器已领取任务，开始执行…';
+    task.updatedAt = Date.now();
+    await noteRunnerSeen(store, task, request, url, null);
+    await store.saveAgentTask(task);
+    await syncAgentChatStatus(store, task);
+    return json(buildAgentPayload(task));
+  }
+
+  // 旧任务：行为不变，仅补充 fetchedAt/runnerVersion 记录
+  if (!task.fetchedAt) task.fetchedAt = Date.now();
+  await noteRunnerSeen(store, task, request, url, null);
+  await store.saveTask(task);
+  return json({
+    taskId: task.id,
+    mode: task.mode || 'chat',
+    workerName: task.workerName,
+    url: task.url,
+    autoDeploy: false,
+    autoPreview: task.autoPreview !== false,
+    requirementCard: task.requirementCard || null,
     messages: task.messages,
     settings: task.settings,
     maxToolRounds: Number(task.maxToolRounds) || 8,
@@ -770,92 +1473,299 @@ async function taskFetchAction(store, taskId, url) {
   });
 }
 
-/** CNB runner 上报进度：更新 chat-status，前端轮询即可看到实时阶段 */
-async function taskProgressAction(store, taskId, body) {
-  const token = String(body.token || '');
-  const task = await store.getTask(taskId);
-  if (!task || task.token !== token) {
-    return json({ error: '任务不存在或令牌无效' }, 404);
+/** POST /api/tasks/:id/events —— 批量事件落库（seq 去重、上限截断），更新 chat-status 与 executorHealth */
+async function taskEventsAction(request, store, taskId, url, body, rawBody) {
+  const { task, response } = await authenticateTask(store, taskId, request, url, body, rawBody);
+  if (response) return response;
+  if (TERMINAL_AGENT_STATUSES.includes(task.status)) {
+    return json({ ok: true, ignored: true, accepted: 0, duplicates: 0, pendingCommands: 0 });
   }
-  await store.touchTask(taskId);
-  await store.setChatStatus(task.projectId, {
-    status: 'running',
-    executor: task.executor || 'github',
-    taskId,
-    startedAt: Date.now(),
-    stage: String(body.stage || 'running'),
-    round: Number(body.round) || 0,
-    note: String(body.note || '执行中…'),
-    updatedAt: Date.now(),
+  const incoming = Array.isArray(body.events) ? body.events : body.event ? [body.event] : body.type ? [body] : [];
+  const { accepted, duplicates } = mergeEvents(task, incoming);
+  await noteRunnerSeen(store, task, request, url, body);
+
+  // runner 上报 cancelled 且正处于 cancelling：直接终结
+  const cancelledEvent = incoming.some((e) => e && String(e.type || '').toLowerCase() === 'cancelled');
+  if (task.mode === 'agent' && cancelledEvent && task.status === 'cancelling') {
+    await finalizeCancelledAgentTask(store, null, task, '🛑 Agent 任务已取消');
+    return json({ ok: true, accepted, duplicates, status: task.status, pendingCommands: 0 });
+  }
+
+  if (task.mode === 'agent') {
+    await store.saveAgentTask(task);
+    await syncAgentChatStatus(store, task);
+  } else {
+    await store.saveTask(task);
+    await store.setChatStatus(task.projectId, {
+      status: 'running', executor: task.executor || 'github', taskId,
+      startedAt: task.createdAt || Date.now(), stage: task.stage || 'running',
+      round: (task.usage && task.usage.steps) || 0, note: task.note || '执行中…', updatedAt: Date.now(),
+    });
+  }
+  return json({
+    ok: true, accepted, duplicates, status: task.status,
+    pendingCommands: Array.isArray(task.commands) ? task.commands.length : 0,
   });
-  return json({ ok: true });
 }
 
-/** CNB runner 回传结果：写回对话历史/代码/版本/记忆，并清理状态 */
-async function taskResultAction(store, taskId, body) {
-  const token = String(body.token || '');
-  const task = await store.getTask(taskId);
-  if (!task || task.token !== token) {
-    return json({ error: '任务不存在或令牌无效' }, 404);
+/** POST /api/tasks/:id/checkpoint —— 存检查点（续跑依据） */
+async function taskCheckpointAction(request, store, taskId, url, body, rawBody) {
+  const { task, response } = await authenticateTask(store, taskId, request, url, body, rawBody);
+  if (response) return response;
+  if (TERMINAL_AGENT_STATUSES.includes(task.status)) {
+    return json({ ok: true, ignored: true });
   }
-  const r = await finishAsyncTask(store, task, body);
-  return json(r.ok ? { ok: true } : { error: r.error }, r.ok ? 200 : 500);
+  let checkpoint = body.checkpoint !== undefined ? body.checkpoint : null;
+  if (checkpoint === null && body.checkpoint === undefined) {
+    const { token, runnerVersion, ...rest } = body;
+    checkpoint = Object.keys(rest).length ? rest : null;
+  }
+  const size = checkpoint ? JSON.stringify(checkpoint).length : 0;
+  if (size > MAX_CHECKPOINT_BYTES) {
+    return json({ error: `检查点过大（${size} 字节，上限 ${MAX_CHECKPOINT_BYTES}）`, code: 'CHECKPOINT_TOO_LARGE' }, 413);
+  }
+  task.checkpoint = checkpoint;
+  task.checkpointAt = Date.now();
+  task.heartbeatAt = Date.now();
+  task.updatedAt = Date.now();
+  if (body.usage || body.todos) applyEventToTask(task, { type: 'checkpoint', usage: body.usage, todos: body.todos });
+  await noteRunnerSeen(store, task, request, url, body);
+  if (task.mode === 'agent') {
+    await store.saveAgentTask(task);
+    await syncAgentChatStatus(store, task);
+  } else {
+    await store.saveTask(task);
+  }
+  return json({ ok: true, checkpointAt: task.checkpointAt });
 }
 
-/** 把 CNB runner 的执行结果合并进项目（与流式路径的落库逻辑保持一致） */
+/** POST /api/tasks/:id/heartbeat —— 更新心跳，返回待下发 commands（取走即清） */
+async function taskHeartbeatAction(request, store, taskId, url, body, rawBody) {
+  const { task, response } = await authenticateTask(store, taskId, request, url, body, rawBody);
+  if (response) return response;
+  if (TERMINAL_AGENT_STATUSES.includes(task.status)) {
+    return json({ ok: true, ignored: true, status: task.status, commands: [], serverTime: Date.now() });
+  }
+  task.heartbeatAt = Date.now();
+  task.updatedAt = Date.now();
+  if (body.stage || body.note || body.usage || body.todos || body.status) {
+    applyEventToTask(task, {
+      type: body.status ? String(body.status) : 'heartbeat',
+      stage: body.stage, note: body.note, usage: body.usage, todos: body.todos,
+      steps: body.steps, tokensUsed: body.tokensUsed,
+    });
+  }
+  await noteRunnerSeen(store, task, request, url, body);
+  const commands = Array.isArray(task.commands) ? task.commands : [];
+  task.commands = [];
+  if (task.mode === 'agent') {
+    await store.saveAgentTask(task);
+    await syncAgentChatStatus(store, task);
+  } else {
+    await store.saveTask(task);
+  }
+  return json({
+    ok: true,
+    serverTime: Date.now(),
+    status: task.status,
+    commands,
+    deadlineAt: task.deadlineAt || null,
+    budget: task.budget || null,
+  });
+}
+
+/** runner 上报进度（旧兼容 + v2 字段）：更新 chat-status，前端轮询可见实时阶段 */
+async function taskProgressAction(request, store, taskId, url, body, rawBody) {
+  const { task, response } = await authenticateTask(store, taskId, request, url, body, rawBody);
+  if (response) return response;
+  if (TERMINAL_AGENT_STATUSES.includes(task.status)) {
+    return json({ ok: true, ignored: true, pendingCommands: 0 });
+  }
+  task.heartbeatAt = Date.now();
+  task.updatedAt = Date.now();
+  applyEventToTask(task, {
+    type: body.type || 'progress',
+    stage: body.stage, note: body.note, todos: body.todos,
+    pendingQuestion: body.pendingQuestion, pendingApproval: body.pendingApproval,
+    usage: body.usage, steps: body.steps != null ? body.steps : body.round, tokensUsed: body.tokensUsed,
+  });
+  await noteRunnerSeen(store, task, request, url, body);
+  if (task.mode === 'agent') {
+    await store.saveAgentTask(task);
+    await syncAgentChatStatus(store, task);
+  } else {
+    await store.saveTask(task);
+    await store.setChatStatus(task.projectId, {
+      status: 'running',
+      executor: task.executor || 'github',
+      taskId,
+      startedAt: task.createdAt || Date.now(),
+      stage: String(body.stage || 'running'),
+      round: Number(body.round) || 0,
+      note: String(body.note || '执行中…'),
+      updatedAt: Date.now(),
+    });
+  }
+  return json({ ok: true, pendingCommands: Array.isArray(task.commands) ? task.commands.length : 0 });
+}
+
+/** runner 回传结果：写回对话历史/代码/版本/记忆，并清理状态（Agent 任务保留记录供查看/续跑） */
+async function taskResultAction(request, store, taskId, url, body, rawBody) {
+  const { task, response } = await authenticateTask(store, taskId, request, url, body, rawBody);
+  if (response) return response;
+  if (task.mode === 'agent' && TERMINAL_AGENT_STATUSES.includes(task.status)) {
+    return json({ ok: true, duplicate: true, status: task.status });
+  }
+  await noteRunnerSeen(store, task, request, url, body);
+  const r = await finishAsyncTask(store, task, body);
+  return json(r.ok ? { ok: true, status: r.status, degraded: !!r.degraded } : { error: r.error }, r.ok ? 200 : 500);
+}
+
+/** diff 摘要文本（字符串 diff 截断；对象 diff 提取增删行/文件数） */
+function formatAgentDiff(diff, changedFiles) {
+  const filesNote = Array.isArray(changedFiles) && changedFiles.length
+    ? `变更文件 ${changedFiles.length} 个：${changedFiles.slice(0, 10).join('、')}${changedFiles.length > 10 ? '…' : ''}`
+    : '';
+  if (typeof diff === 'string') {
+    const head = diff.trim().slice(0, 600);
+    return [filesNote, head].filter(Boolean).join('\n');
+  }
+  if (diff && typeof diff === 'object') {
+    const bits = [];
+    if (diff.added != null || diff.removed != null) bits.push(`新增 ${diff.added || 0} 行，删除 ${diff.removed || 0} 行`);
+    if (diff.summary) bits.push(String(diff.summary).slice(0, 300));
+    if (Array.isArray(diff.files) && diff.files.length) bits.push(`文件：${diff.files.map((f) => (typeof f === 'string' ? f : f.path || '')).filter(Boolean).slice(0, 10).join('、')}`);
+    return [filesNote, bits.join('，')].filter(Boolean).join('；');
+  }
+  return filesNote;
+}
+
+/**
+ * 把 runner 执行结果合并进项目（旧 payload 行为不变；Agent payload 扩展落库）：
+ * - agent/files/diff 落项目（files、memoryV2、agentLastRun 摘要、版本快照）
+ * - 预览采纳同现有逻辑（previewUrl 直接采纳；无预览但有代码则构建器补做预览）
+ * - 旧 runner 结果无 agent 字段时标记 degraded 并在历史中说明
+ */
 async function finishAsyncTask(store, task, payload) {
   const project = await store.getProject(task.projectId);
   if (!project) return { ok: false, error: '项目不存在' };
+  const isAgent = task.mode === 'agent';
 
   const error = String(payload.error || '').trim();
   const reply = String(payload.reply || '').trim();
-  if (error) {
+  const agentInfo = payload.agent && typeof payload.agent === 'object' ? payload.agent : null;
+  const cancelled = payload.cancelled === true || error === 'cancelled' || (task.status === 'cancelling' && /cancel/i.test(error));
+  if (isAgent && !agentInfo && !cancelled) task.degraded = true;
+
+  const files = normalizeFiles(payload.files || (agentInfo && agentInfo.files));
+  const code = (typeof payload.code === 'string' && payload.code) || deriveCodeFromFiles(files);
+  const diff = agentInfo && agentInfo.diff !== undefined ? agentInfo.diff : payload.diff !== undefined ? payload.diff : null;
+  const changedFiles = (agentInfo && Array.isArray(agentInfo.changedFiles) && agentInfo.changedFiles.map(String).slice(0, 200))
+    || (Array.isArray(payload.changedFiles) && payload.changedFiles.map(String).slice(0, 200))
+    || (files ? files.map((f) => f.path) : []);
+  const memoryV2 = payload.memoryV2 || (agentInfo && agentInfo.memoryV2) || null;
+
+  let finalStatus = 'done';
+  if (cancelled) {
+    finalStatus = 'cancelled';
+    project.history.push({ role: 'system', content: '🛑 Agent 任务已取消' });
+  } else if (error) {
+    finalStatus = 'failed';
     const logLink = task.ghRunUrl ? `（运行日志：${task.ghRunUrl}）` : (task.buildLogUrl ? `（构建日志：${task.buildLogUrl}）` : '');
     project.history.push({ role: 'system', content: `⚠️ 对话任务执行失败：${error.slice(0, 500)}${logLink}` });
   } else {
     if (reply) project.history.push({ role: 'assistant', content: reply });
-    const code = payload.code || null;
     if (code) project.code = code;
-    const deployed = !!payload.deployed;
-    const deployError = payload.deployError ? String(payload.deployError) : '';
-    if (deployed && payload.url) {
-      project.url = payload.url;
-      project.deployed = true;
-      project.deployedAt = Date.now();
-      project.history.push({ role: 'system', content: `✅ 已自动部署到：${payload.url}` });
-    } else if (deployError) {
-      project.history.push({
-        role: 'system',
-        content: `⚠️ 代码已生成，但自动部署失败：${deployError}（可稍后在「代码」页手动重新部署）`,
-      });
-    }
+    if (files) project.files = files;
+    if (memoryV2) project.memoryV2 = sanitizeDeep(memoryV2, 0, 8000);
     const toolResults = Array.isArray(payload.toolResults) ? payload.toolResults : [];
     toolResults.forEach((r, i) => {
       project.history.push({ role: 'system', content: formatToolResult(r, i + 1) });
     });
-    const smokeTest = payload.smokeTest || null;
-    if (smokeTest) {
-      if (!smokeTest.error && smokeTest.status < 400) {
-        project.history.push({
-          role: 'system',
-          content: `🌐 冒烟测试：${smokeTest.route === '/' ? '根路径 /' : smokeTest.route} → HTTP ${smokeTest.status} ✅`,
-        });
-      } else {
-        project.history.push({ role: 'system', content: formatTestResult(smokeTest, '冒烟测试：') });
-      }
+    const settings = await store.getSettings();
+    if (!project.workflow) {
+      project.workflow = { requirementCard: task.requirementCard || buildRequirementCard(task.userMessage, project), plan: makePlan('generate'), updatedAt: Date.now() };
     }
-    if (deployed) {
-      // 先更新项目功能记忆，再存档版本（版本快照包含最新记忆）
-      const settings = await store.getSettings();
+    if (payload.previewUrl) {
+      // 新 runner 已做预览部署+测试：直接采纳结果，不触碰生产
+      project.preview = {
+        workerName: previewWorkerName(project.workerName),
+        url: payload.previewUrl,
+        tests: payload.tests || null,
+        repairRounds: Number(payload.repairRounds) || 0,
+        testedAt: Date.now(),
+      };
+      project.workflow.plan = finishPlan(setPlanStep(setPlanStep(project.workflow.plan, 'preview', 'done'), 'test', payload.tests && payload.tests.passed ? 'done' : 'failed'), !!(payload.tests && payload.tests.passed));
+      project.workflow.updatedAt = Date.now();
+      project.history.push({ role: 'system', content: `🧪 预览已部署（未上线生产）：${payload.previewUrl}` });
+      if (payload.tests) project.history.push({ role: 'system', content: formatTestChecklist(payload.tests) });
       await updateProjectMemory(store, settings, project, task.userMessage);
-      pushVersion(project, String(task.userMessage || '对话生成并部署').slice(0, 40) || '对话生成并部署', payload.url || '');
+      pushVersion(project, String(task.userMessage || '对话生成并预览').slice(0, 40), payload.previewUrl, { deployed: false, preview: true });
+    } else if (code && task.autoPreview !== false) {
+      // 旧 runner 未做预览：构建器侧补做预览部署+自动测试+自修复，保证不直上生产
+      await runPreviewWorkflow({ store, settings, project, message: task.userMessage, autoPreview: true, repair: true });
+      await updateProjectMemory(store, settings, project, task.userMessage);
+    } else if (payload.deployError) {
+      project.history.push({ role: 'system', content: `⚠️ 代码已生成，但预览部署失败：${payload.deployError}` });
+    } else if (isAgent && (files || code)) {
+      // Agent 改了文件但未做预览（如无 CF 凭据）：仍留版本快照便于回滚
+      pushVersion(project, String(task.userMessage || 'Agent 修改').slice(0, 40), project.url || '', { deployed: false, preview: false });
     }
+    if (isAgent && diff != null) {
+      const diffText = formatAgentDiff(diff, changedFiles);
+      if (diffText) project.history.push({ role: 'system', content: `📝 变更摘要：${diffText}`.slice(0, 1200) });
+    }
+  }
+  if (isAgent && task.degraded) {
+    project.history.push({
+      role: 'system',
+      content: `⚠️ 执行器 runner 未返回 agent 字段（疑似旧版 runner），本次以降级模式完成；请把 agent-runner / agent-core 同步到 ≥ ${MIN_RUNNER_VERSION} 后再用 Agent 模式。`,
+    });
+  }
+
+  if (isAgent) {
+    task.status = finalStatus;
+    task.stage = finalStatus;
+    task.error = cancelled ? '' : error.slice(0, 1000);
+    task.finishedAt = Date.now();
+    task.updatedAt = Date.now();
+    task.heartbeatAt = Date.now();
+    task.pendingQuestion = null;
+    task.pendingApproval = null;
+    task.commands = [];
+    if (agentInfo) {
+      if (Array.isArray(agentInfo.todos)) task.todos = sanitizeDeep(agentInfo.todos.slice(0, 100));
+      applyEventToTask(task, { type: 'result', steps: agentInfo.steps, tokensUsed: agentInfo.tokensUsed });
+    }
+    if (diff != null) task.diff = sanitizeDeep(diff, 0, 20000);
+    task.changedFiles = changedFiles;
+    if (payload.previewUrl) task.previewUrl = String(payload.previewUrl);
+    if (payload.tests != null) task.tests = sanitizeDeep(payload.tests);
+    scrubTaskSecrets(task);
+
+    project.agentStatus = finalStatus;
+    project.agentLastRun = {
+      taskId: task.id,
+      executor: task.executor || '',
+      status: finalStatus,
+      finishedAt: task.finishedAt,
+      steps: (task.usage && task.usage.steps) || 0,
+      tokensUsed: (task.usage && task.usage.tokensUsed) || 0,
+      todos: Array.isArray(task.todos) ? task.todos : [],
+      changedFiles,
+      diff: diff != null ? sanitizeDeep(diff, 0, 20000) : null,
+      previewUrl: task.previewUrl || '',
+      tests: task.tests || null,
+      degraded: !!task.degraded,
+      error: task.error,
+    };
   }
   project.updatedAt = Date.now();
   await store.saveProject(project);
   await store.clearChatStatus(project.id);
-  await store.deleteTask(task.id);
-  return { ok: true };
+  if (isAgent) await store.saveAgentTask(task);
+  else await store.deleteTask(task.id);
+  return { ok: true, status: finalStatus, degraded: !!task.degraded };
 }
 
 /** 对话：调用大模型 → 提取代码 → 自动部署 */
@@ -878,6 +1788,7 @@ async function chatAction(request, store, id) {
     project.history.pop(); // 上次失败重试去重
   }
   project.history.push({ role: 'user', content: message });
+  project.workflow = { requirementCard: buildRequirementCard(message, project), plan: makePlan('generate'), updatedAt: Date.now() };
   await store.saveProject(project);
 
   await store.setChatStatus(id, { status: 'running', startedAt: Date.now(), stage: 'thinking', round: 1, note: '正在思考…', updatedAt: Date.now() });
@@ -899,65 +1810,44 @@ async function chatAction(request, store, id) {
   project.history.push({ role: 'assistant', content: reply });
   project.updatedAt = Date.now();
 
-  // 提取代码块
-  const code = extractCode(reply);
-  let deployed = false;
-  let url = project.url || '';
+  // 提取代码块 → V1 预览优先：只部署预览 Worker，自动测试，失败自修复（最多 2 轮）
+  let code = extractCode(reply);
+  const autoPreview = body.autoPreview !== undefined ? body.autoPreview !== false : body.autoDeploy !== false;
+  let preview = null;
+  let tests = null;
   let deployError = null;
-
   if (code) {
     project.code = code;
-    if (body.autoDeploy !== false) {
-      try {
-        const r = await doDeploy(store, settings, project, message.slice(0, 40) || '对话生成并部署');
-        deployed = true;
-        url = r.url;
-        project.url = r.url;
-        project.deployed = true;
-        project.deployedAt = Date.now();
-        project.history.push({ role: 'system', content: `✅ 已自动部署到：${r.url}` });
-      } catch (e) {
-        deployError = e.message;
-        project.history.push({
-          role: 'system',
-          content: `⚠️ 代码已生成，但自动部署失败：${e.message}（可稍后在「代码」页手动重新部署）`,
-        });
-      }
+    try {
+      const wf = await runPreviewWorkflow({ store, settings, project, message, autoPreview, repair: true });
+      preview = wf.preview; tests = wf.tests; code = project.code;
+      if (wf.error) deployError = wf.error;
+    } catch (e) {
+      deployError = e.message;
+      project.history.push({ role: 'system', content: `⚠️ 代码已生成，但预览部署失败：${e.message}（生产未改动）` });
     }
+  } else {
+    project.workflow.plan = finishPlan(project.workflow.plan, false);
   }
 
-  // Agent 工具：test-http + 自动冒烟测试（非流式路径）
   let testResult = null;
-  let smokeTest = null;
   const testSpec = extractHttpTest(reply);
   if (testSpec) {
     testResult = await executeHttpTest(testSpec);
     project.history.push({ role: 'system', content: formatTestResult(testResult, 'HTTP ') });
   }
-  if (deployed) {
-    try {
-      smokeTest = await smartSmokeTest(url, project.code);
-      if (smokeTest && !smokeTest.error && smokeTest.status < 400) {
-        project.history.push({
-          role: 'system',
-          content: `🌐 冒烟测试：${smokeTest.route === '/' ? '根路径 /' : smokeTest.route} → HTTP ${smokeTest.status} ✅`,
-        });
-      } else if (smokeTest) {
-        project.history.push({ role: 'system', content: formatTestResult(smokeTest, '冒烟测试：') });
-      }
-    } catch (_) { /* ignore */ }
-  }
-
-  // 部署成功：先更新项目功能记忆，再存档版本（版本快照包含最新记忆）
-  if (deployed && message) {
+  if (code && message) {
     await updateProjectMemory(store, settings, project, message);
   }
-  if (deployed) {
-    pushVersion(project, message.slice(0, 40) || '对话生成并部署', url);
-  }
+  project.updatedAt = Date.now();
   await store.saveProject(project);
   await store.clearChatStatus(id);
-  return json({ project, reply, code, deployed, url, deployError, testResult, smokeTest });
+  return json({
+    project, reply, code,
+    deployed: false, url: project.url || '', deployError,
+    previewDeployed: !!preview, previewUrl: preview ? preview.url : '', preview, tests,
+    workflow: project.workflow, testResult, smokeTest: null,
+  });
 }
 
 /**
@@ -985,9 +1875,10 @@ async function streamChatAction(request, store, id) {
     project.history.pop();
   }
   project.history.push({ role: 'user', content: message });
+  project.workflow = { requirementCard: buildRequirementCard(message, project), plan: makePlan('generate'), updatedAt: Date.now() };
   project.updatedAt = Date.now();
   await store.saveProject(project);
-  await store.setChatStatus(id, { status: 'running', startedAt: Date.now() });
+  await store.setChatStatus(id, { status: 'running', startedAt: Date.now(), stage: 'thinking', note: '正在生成代码…', updatedAt: Date.now() });
 
   // P0优化：上下文压缩延后到对话结束后后台执行，不阻塞用户发消息
   let messages = buildMessages(project);
@@ -1002,6 +1893,7 @@ async function streamChatAction(request, store, id) {
       const send = (event, data) => {
         controller.enqueue(encoder.encode(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`));
       };
+      send('workflow', { workflow: project.workflow, stage: 'generate' });
       const taskStartedAt = Date.now();
       const MAX_TASK_MS = 600000; // 任务总时长兜底（10 分钟）
       let forcedEnd = false;
@@ -1144,80 +2036,58 @@ async function streamChatAction(request, store, id) {
           messages = [{ role: 'system', content: SYSTEM_PROMPT }, ...cur.history.slice(-40)];
         }
 
-        // ============ 循环结束：部署 + 冒烟测试 ============
+        // ============ 循环结束：V1 预览部署 + 自动测试 + 自修复 ============
         await store.setChatStatus(id, {
           status: 'running',
           startedAt: (await store.getChatStatus(id))?.startedAt || Date.now(),
-          stage: 'deploying',
+          stage: 'preview',
           round: 0,
-          note: '正在部署与测试…',
+          note: '正在部署预览并自动测试…',
           updatedAt: Date.now(),
         });
         const cur = await store.getProject(id);
-        let deployed = false;
-        let url = cur.url || '';
+        if (!cur.workflow) cur.workflow = project.workflow;
         let deployError = null;
-        const fullReply = allRoundTexts.join('\n'); // 全部轮次合并（代码可能出现在任意一轮）
-        const code = extractCode(fullReply);
+        let preview = null;
+        let tests = null;
+        const fullReply = allRoundTexts.join('\n');
+        let code = extractCode(fullReply);
+        const autoPreview = body.autoPreview !== undefined ? body.autoPreview !== false : body.autoDeploy !== false;
         if (code) {
           cur.code = code;
-          if (body.autoDeploy !== false) {
-            try {
-              const r = await doDeploy(store, settings, cur, message.slice(0, 40) || '对话生成并部署');
-              deployed = true;
-              url = r.url;
-              cur.url = r.url;
-              cur.deployed = true;
-              cur.deployedAt = Date.now();
-              cur.history.push({ role: 'system', content: `✅ 已自动部署到：${r.url}` });
-            } catch (e) {
-              deployError = e.message;
-              cur.history.push({
-                role: 'system',
-                content: `⚠️ 代码已生成，但自动部署失败：${e.message}（可稍后在「代码」页手动重新部署）`,
-              });
-            }
+          try {
+            const wf = await runPreviewWorkflow({
+              store, settings, project: cur, message, autoPreview, repair: true,
+              send: (stage, data) => send('workflow', { stage, ...data }),
+            });
+            preview = wf.preview; tests = wf.tests; code = cur.code;
+            if (wf.error) deployError = wf.error;
+          } catch (e) {
+            deployError = e.message;
+            cur.history.push({ role: 'system', content: `⚠️ 代码已生成，但预览部署失败：${e.message}（生产未改动）` });
           }
+          if (message) await updateProjectMemory(store, settings, cur, message);
+        } else {
+          cur.workflow.plan = finishPlan(cur.workflow.plan, false);
         }
-
-        // 部署成功：更新项目功能记忆，存档版本
-        if (deployed && message) {
-          await updateProjectMemory(store, settings, cur, message);
-        }
-        if (deployed) {
-          pushVersion(cur, message.slice(0, 40) || '对话生成并部署', url);
-        }
+        cur.updatedAt = Date.now();
         await store.saveProject(cur);
         await store.clearChatStatus(id);
-
-        // P0优化：立即返回部署结果，不等冒烟测试（用户秒收反馈）
+        send('workflow', { workflow: cur.workflow, preview, tests, stage: 'confirm' });
         send('done', {
           reply: fullReply,
           code,
-          deployed,
-          url,
+          deployed: false,
+          url: cur.url || '',
           deployError,
+          previewDeployed: !!preview,
+          previewUrl: preview ? preview.url : '',
+          preview,
+          tests,
+          workflow: cur.workflow,
           testResult: allToolResults.length ? allToolResults[allToolResults.length - 1] : null,
-          toolRounds: allToolResults.length ? undefined : 0,
           project: cur,
         });
-
-        // 冒烟测试在 stream 内异步执行，结果通过 'smoke' 事件推送（前端实时显示）
-        if (deployed) {
-          try {
-            const smokeTest = await smartSmokeTest(url, cur.code);
-            if (smokeTest && !smokeTest.error && smokeTest.status < 400) {
-              cur.history.push({
-                role: 'system',
-                content: `🌐 冒烟测试：${smokeTest.route === '/' ? '根路径 /' : smokeTest.route} → HTTP ${smokeTest.status} ✅`,
-              });
-            } else if (smokeTest) {
-              cur.history.push({ role: 'system', content: formatTestResult(smokeTest, '冒烟测试：') });
-            }
-            send('smoke', { result: smokeTest });
-            await store.saveProject(cur);
-          } catch (_) { /* ignore */ }
-        }
 
         controller.close();
       } catch (e) {
@@ -1356,30 +2226,65 @@ async function maybeCompact(store, settings, project) {
   }
 }
 
-/** 手动部署当前代码 */
-async function deployAction(store, id) {
+/** 上一已部署（生产）版本代码，用于差异对比 */
+function lastDeployedCode(project) {
+  const versions = (project.versions || []).filter((v) => v.deployed && !v.preview);
+  return versions.length ? versions[versions.length - 1].code || '' : '';
+}
+
+/** 正式部署确认信息：项目/目标/行数/差异/预览测试结果 */
+function confirmationInfo(project, settings, code, actionLabel) {
+  const targetCode = code || project.code || '';
+  const diff = diffSummary(lastDeployedCode(project), targetCode);
+  const subdomain = (settings && settings.cfSubdomain) || '';
+  return {
+    action: actionLabel || '正式部署',
+    projectName: project.name,
+    workerName: project.workerName,
+    targetUrl: project.url || (subdomain ? `https://${project.workerName}.${subdomain}.workers.dev` : `${project.workerName}.workers.dev`),
+    lines: targetCode ? targetCode.split('\n').length : 0,
+    diff,
+    diffText: formatDiffSummary(diff),
+    previewUrl: (project.preview && project.preview.url) || '',
+    previewTests: project.preview && project.preview.tests
+      ? {
+          passed: !!project.preview.tests.passed,
+          passCount: project.preview.tests.passCount || 0,
+          warnCount: project.preview.tests.warnCount || 0,
+          failCount: project.preview.tests.failCount || 0,
+          testedAt: project.preview.tests.testedAt || null,
+        }
+      : null,
+    requirementCard: (project.workflow && project.workflow.requirementCard) || null,
+  };
+}
+
+/** 手动正式部署：必须带 confirm:true，否则只返回确认信息不部署 */
+async function deployAction(request, store, id) {
   const project = await store.getProject(id);
   if (!project) return json({ error: '项目不存在' }, 404);
-
+  const body = await request.json().catch(() => ({}));
   const settings = await store.getSettings();
+  if (body.confirm !== true) {
+    return json({ needsConfirm: true, confirmation: confirmationInfo(project, settings, project.code, '正式部署') });
+  }
   const oauth = await store.getOAuth();
-  const hasCred =
-    (oauth && oauth.accessToken) || (settings.cfToken && settings.cfAccountId);
+  const hasCred = (oauth && oauth.accessToken) || (settings.cfToken && settings.cfAccountId);
   if (!hasCred) {
-    return json(
-      { error: '请先在「设置」中完成 Cloudflare 在线登录，或填写 API Token + Account ID' },
-      400
-    );
+    return json({ error: '请先在「设置」中完成 Cloudflare 在线登录，或填写 API Token + Account ID' }, 400);
   }
   if (!project.code) return json({ error: '项目还没有可部署的代码' }, 400);
-
   try {
     const r = await doDeploy(store, settings, project, '手动部署');
     project.url = r.url;
     project.deployed = true;
     project.deployedAt = Date.now();
     project.updatedAt = Date.now();
-    project.history.push({ role: 'system', content: `✅ 已部署到：${r.url}` });
+    if (project.workflow) {
+      project.workflow.plan = setPlanStep(project.workflow.plan, 'confirm', 'done');
+      project.workflow.updatedAt = Date.now();
+    }
+    project.history.push({ role: 'system', content: `✅ 已正式部署到：${r.url}` });
     pushVersion(project, '手动部署', r.url);
     await store.saveProject(project);
     return json({ project, url: r.url });
@@ -1388,49 +2293,153 @@ async function deployAction(store, id) {
   }
 }
 
+/** 手动预览部署+自动测试（不自修复、不触碰生产） */
+async function previewAction(store, id) {
+  const project = await store.getProject(id);
+  if (!project) return json({ error: '项目不存在' }, 404);
+  if (!project.code) return json({ error: '项目还没有可部署的代码' }, 400);
+  const settings = await store.getSettings();
+  if (!project.workflow) {
+    project.workflow = { requirementCard: buildRequirementCard(project.description || project.name, project), plan: makePlan('static'), updatedAt: Date.now() };
+  }
+  try {
+    const wf = await runPreviewWorkflow({ store, settings, project, message: '手动预览', autoPreview: true, repair: false });
+    project.updatedAt = Date.now();
+    await store.saveProject(project);
+    return json({ project, preview: wf.preview, tests: wf.tests, workflow: project.workflow, error: wf.error || null });
+  } catch (e) {
+    return json({ error: e.message }, 502);
+  }
+}
+
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 /**
- * 智能冒烟测试：从代码提取路由，逐个探测，找到第一个正常响应。
- * - 部署后先等待 3 秒（Cloudflare 边缘传播），降低「刚部署就 404」的误报；
- * - 对 404/5xx/网络错误最多重试 3 次（间隔 4 秒），排除边缘同步与上游抖动；
- * - 代理类 Worker（透传上游状态码）命中 404 时标记 proxyHint，提示文案区分「上游 404」与「未处理根路径」。
+ * V1 预览工作流：静态检查 → 预览部署 → 自动测试 → 失败自修复（最多 2 轮）。
+ * 只部署 <workerName>-preview，绝不触碰生产 Worker 与 project.url/deployed。
  */
-async function smartSmokeTest(url, code) {
-  const routes = extractRoutes(code || '');
-  const proxyHint = detectProxyWorker(code);
-  let last = null;
-  await sleep(3000); // 部署后等待边缘传播
-  for (const r of routes) {
-    const target = r === '/' ? url : `${url}${r}`;
-    for (let attempt = 0; attempt < 3; attempt++) {
-      const res = await executeHttpTest(`GET ${target}`);
-      last = { ...res, route: r, proxyHint };
-      if (!res.error && res.status < 400) return last; // 找到正常响应即通过
-      if (res.error || res.status === 404 || res.status >= 500) {
-        await sleep(4000); // 网络错误 / 404 / 5xx：可能传播延迟或上游抖动，等待后重试
-      } else {
-        break; // 其他状态（如 401/403）不重试，进入下一路由
+async function runPreviewWorkflow({ store, settings, project, message, autoPreview = true, repair = true, send }) {
+  if (!project.workflow) {
+    project.workflow = { requirementCard: buildRequirementCard(message, project), plan: makePlan('generate'), updatedAt: Date.now() };
+  }
+  const emit = (stage) => { try { send && send(stage, { workflow: project.workflow, preview: project.preview || null }); } catch (_) { /* ignore */ } };
+  let plan = setPlanStep(project.workflow.plan, 'generate', 'done');
+  plan = setPlanStep(plan, 'static', 'running');
+  project.workflow.plan = plan;
+  project.workflow.updatedAt = Date.now();
+  emit('static');
+
+  let check = staticCheck(project.code);
+  project.workflow.staticCheck = check;
+  if (!autoPreview) {
+    project.workflow.plan = finishPlan(setPlanStep(plan, 'static', check.ok ? 'done' : 'failed'), check.ok);
+    project.history.push({ role: 'system', content: check.ok ? '🔎 静态检查通过（未开启自动预览，生产未改动）' : `🔎 静态检查未通过：${check.issues.join('；')}` });
+    return { preview: null, tests: null, staticCheck: check, error: check.ok ? null : check.issues.join('；') };
+  }
+
+  const previewName = previewWorkerName(project.workerName);
+  let preview = null;
+  let tests = null;
+  let repairRounds = 0;
+  let lastError = null;
+
+  for (let round = 0; round <= 2; round++) {
+    check = staticCheck(project.code);
+    project.workflow.staticCheck = check;
+    project.workflow.plan = setPlanStep(project.workflow.plan, 'static', check.ok ? 'done' : 'failed');
+    if (!check.ok) {
+      lastError = `静态检查未通过：${check.issues.join('；')}`;
+      tests = { passed: false, passCount: 0, warnCount: 0, failCount: check.issues.length, results: check.issues.map((i) => ({ route: '(静态检查)', verdict: 'fail', error: i })), testedAt: Date.now() };
+    } else {
+      project.workflow.plan = setPlanStep(project.workflow.plan, 'preview', 'running');
+      emit('preview');
+      try {
+        const r = await deployToScript(store, settings, previewName, project.code, { previewDomain: true });
+        preview = { workerName: previewName, url: r.url, workersDevUrl: r.workersDevUrl || '', customDomain: r.customDomain || '', domainError: r.domainError || '', testedAt: null, tests: null, repairRounds };
+        project.preview = preview;
+        project.workflow.plan = setPlanStep(project.workflow.plan, 'preview', 'done');
+        project.workflow.plan = setPlanStep(project.workflow.plan, 'test', 'running');
+        emit('test');
+        tests = await runPreviewTests(r.url, project.code);
+        preview.tests = tests;
+        preview.testedAt = tests.testedAt;
+        preview.repairRounds = repairRounds;
+        project.preview = preview;
+        project.workflow.plan = setPlanStep(project.workflow.plan, 'test', tests.passed ? 'done' : 'failed');
+        lastError = tests.passed ? null : `自动测试 ${tests.failCount} 项未通过`;
+      } catch (e) {
+        lastError = e.message;
+        project.workflow.plan = setPlanStep(project.workflow.plan, 'preview', 'failed');
+        tests = null;
+        break;
       }
     }
+    emit('test');
+    if (tests && tests.passed) break;
+    if (!repair || round >= 2) break;
+    // 自修复：把失败信息回喂模型，最多 2 轮
+    repairRounds++;
+    project.history.push({ role: 'system', content: `🛠️ 预览测试未通过，正在自动修复（第 ${repairRounds}/2 轮）…` });
+    emit('repair');
+    try {
+      const failText = tests ? formatTestChecklist(tests) : lastError;
+      const reply = await callChatCompletion(settings, [
+        { role: 'system', content: SYSTEM_PROMPT },
+        {
+          role: 'user',
+          content: `下面这个 Cloudflare Worker 预览测试失败，请修复后输出完整代码（只输出一个 javascript 代码块，不要解释）。\n需求卡：${JSON.stringify(project.workflow.requirementCard || {})}\n失败信息：\n${failText}\n当前代码：\n\`\`\`javascript\n${project.code}\n\`\`\``,
+        },
+      ]);
+      const fixed = extractCode(reply);
+      if (!fixed || fixed === project.code) { lastError = '自修复未产生新代码，已停止'; break; }
+      project.code = fixed;
+      project.history.push({ role: 'assistant', content: reply });
+    } catch (e) {
+      lastError = `自修复调用失败：${e.message}`;
+      break;
+    }
   }
-  return last;
+
+  const ok = !!(tests && tests.passed);
+  project.workflow.plan = finishPlan(project.workflow.plan, ok);
+  project.workflow.updatedAt = Date.now();
+  if (preview) {
+    project.history.push({ role: 'system', content: `🧪 预览已部署（未上线生产）：${preview.url}` });
+    if (tests) project.history.push({ role: 'system', content: formatTestChecklist(tests) });
+    if (!ok) project.history.push({ role: 'system', content: `⚠️ 预览测试未通过${repair ? `（已自修复 ${repairRounds} 轮）` : ''}，已停下等待人工确认，生产未改动。` });
+    pushVersion(project, String(message || '预览部署').slice(0, 40) || '预览部署', preview.url, { deployed: false, preview: true });
+  } else if (lastError) {
+    project.history.push({ role: 'system', content: `⚠️ 预览部署失败：${lastError}（生产未改动）` });
+  }
+  emit('confirm');
+  return { preview, tests, staticCheck: check, repairRounds, error: ok ? null : lastError };
 }
 
-/** 执行部署：解析凭据（OAuth 优先，自动刷新）→ 缓存子域 → 上传脚本 → 存档版本 → 返回访问地址 */
-async function doDeploy(store, settings, project, note) {
+/** 部署到指定脚本名并返回 workers.dev 地址 */
+async function deployToScript(store, settings, scriptName, code, opts = {}) {
   const cred = await getCredentials(store, settings);
   if (!settings.cfSubdomain) {
-    const r = await getAccountSubdomain(cred.token, cred.accountId);
-    settings.cfSubdomain = r.subdomain;
+    const sd = await getAccountSubdomain(cred.token, cred.accountId);
+    settings.cfSubdomain = sd;
     await store.saveSettings(settings);
   }
-  await deployWorker({
-    cfToken: cred.token,
-    accountId: cred.accountId,
-    scriptName: project.workerName,
-    code: project.code,
-  });
-  const url = `https://${project.workerName}.${settings.cfSubdomain}.workers.dev`;
-  return { url };
+  await deployWorker({ cfToken: cred.token, accountId: cred.accountId, scriptName, code });
+  const workersDevUrl = `https://${scriptName}.${settings.cfSubdomain}.workers.dev`;
+  if (opts.previewDomain) {
+    // 预览绑自定义域名：构建器 fetch 同账号 workers.dev 会被 1042 拦截，自定义域名可正常自动测试
+    const suffix = settings.previewDomainSuffix || 'logg.click';
+    const hostname = `${scriptName}.${suffix}`;
+    try {
+      await attachCustomDomain(cred.token, cred.accountId, hostname, scriptName, suffix);
+      return { url: `https://${hostname}`, workersDevUrl, customDomain: hostname };
+    } catch (e) {
+      return { url: workersDevUrl, workersDevUrl, domainError: e.message };
+    }
+  }
+  return { url: workersDevUrl, workersDevUrl };
+}
+
+/** 执行生产部署 */
+async function doDeploy(store, settings, project, note) {
+  return deployToScript(store, settings, project.workerName, project.code);
 }
