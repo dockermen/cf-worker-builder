@@ -123,7 +123,7 @@ function collect() {
 }
 
 test('导出契约版本', () => {
-  assert.equal(AGENT_CORE_VERSION, '1.1.0');
+  assert.equal(AGENT_CORE_VERSION, '1.2.0');
 });
 
 test('原生 tool calling 完整链：规划→读文件→改多文件→测试先失败→自修复→预览→验收→diff', async (t) => {
@@ -197,7 +197,8 @@ else { console.error('not v2 yet'); process.exit(1); }
     assert.ok(types.has(type), `缺事件类型 ${type}`);
   }
   assert.ok(events.every((e, i) => e.seq === i + 1 && typeof e.ts === 'number' && e.summary));
-  assert.ok(checkpoints.length >= 9, `检查点应每步保存，实际 ${checkpoints.length}`);
+  // KV 写优化后检查点降频（每 3 步/60 秒 + 终态强制），不再每步保存
+  assert.ok(checkpoints.length >= 3 && checkpoints.length < 9, `检查点应降频保存，实际 ${checkpoints.length}`);
   const lastCp = checkpoints.at(-1);
   assert.equal(lastCp.step, 9);
   assert.equal(lastCp.protocol, 'native');

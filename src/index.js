@@ -39,6 +39,7 @@ import {
   timingSafeEqualStr, extractTaskToken, extractRunnerVersion, verifyTaskSignature,
   mergeEvents, applyEventToTask, isStalled, publicAgentTask, publicExecutorHealth,
   publicModelCapability, normalizeFiles, deriveCodeFromFiles, sanitizeDeep, resolveAgentFinalStatus, mergeTodos,
+  shouldPersistHeartbeat, shouldPersistCheckpoint,
 } from './agent-task.js';
 
 export default {
@@ -1514,16 +1515,19 @@ async function taskEventsAction(request, store, taskId, url, body, rawBody) {
     return json({ ok: true, accepted, duplicates, status: task.status, pendingCommands: 0 });
   }
 
-  if (task.mode === 'agent') {
-    await store.saveAgentTask(task);
-    await syncAgentChatStatus(store, task);
-  } else {
-    await store.saveTask(task);
-    await store.setChatStatus(task.projectId, {
-      status: 'running', executor: task.executor || 'github', taskId,
-      startedAt: task.createdAt || Date.now(), stage: task.stage || 'running',
-      round: (task.usage && task.usage.steps) || 0, note: task.note || '执行中…', updatedAt: Date.now(),
-    });
+  // KV 写优化：全是重复事件且无 ack 时不落盘
+  if (accepted > 0 || ackIds.length) {
+    if (task.mode === 'agent') {
+      await store.saveAgentTask(task, { index: false });
+      await syncAgentChatStatus(store, task);
+    } else {
+      await store.saveTask(task);
+      await store.setChatStatus(task.projectId, {
+        status: 'running', executor: task.executor || 'github', taskId,
+        startedAt: task.createdAt || Date.now(), stage: task.stage || 'running',
+        round: (task.usage && task.usage.steps) || 0, note: task.note || '执行中…', updatedAt: Date.now(),
+      });
+    }
   }
   const pending = await store.listAgentCommands(task.id).catch(() => []);
   return json({
@@ -1548,8 +1552,13 @@ async function taskCheckpointAction(request, store, taskId, url, body, rawBody) 
   if (size > MAX_CHECKPOINT_BYTES) {
     return json({ error: `检查点过大（${size} 字节，上限 ${MAX_CHECKPOINT_BYTES}）`, code: 'CHECKPOINT_TOO_LARGE' }, 413);
   }
-  task.checkpoint = checkpoint;
-  task.checkpointAt = Date.now();
+  // KV 写优化：高频重复检查点节流（runner 侧已降频，此为旧 runner 兜底）；
+  // ack 仍照常处理（指令可靠性优先），被节流的检查点由下一次推进覆盖。
+  const persistCheckpoint = shouldPersistCheckpoint(task, checkpoint);
+  if (persistCheckpoint) {
+    task.checkpoint = checkpoint;
+    task.checkpointAt = Date.now();
+  }
   task.heartbeatAt = Date.now();
   task.updatedAt = Date.now();
   const cpUsage = body.usage || (checkpoint && (checkpoint.step != null || checkpoint.tokensUsed != null)
@@ -1560,13 +1569,15 @@ async function taskCheckpointAction(request, store, taskId, url, body, rawBody) 
     await store.ackAgentCommands(task.id, body.ackCommandIds).catch(() => {});
   }
   await noteRunnerSeen(store, task, request, url, body);
-  if (task.mode === 'agent') {
-    await store.saveAgentTask(task);
-    await syncAgentChatStatus(store, task);
-  } else {
-    await store.saveTask(task);
+  if (persistCheckpoint) {
+    if (task.mode === 'agent') {
+      await store.saveAgentTask(task, { index: false });
+      await syncAgentChatStatus(store, task);
+    } else {
+      await store.saveTask(task);
+    }
   }
-  return json({ ok: true, checkpointAt: task.checkpointAt });
+  return json({ ok: true, checkpointAt: task.checkpointAt, throttled: !persistCheckpoint });
 }
 
 /** POST /api/tasks/:id/heartbeat —— 更新心跳/usage，ack 已采纳指令，返回待下发 commands（独立 key，delivered 不删除） */
@@ -1576,6 +1587,13 @@ async function taskHeartbeatAction(request, store, taskId, url, body, rawBody) {
   if (TERMINAL_AGENT_STATUSES.includes(task.status)) {
     return json({ ok: true, ignored: true, status: task.status, commands: [], serverTime: Date.now() });
   }
+  // KV 写优化：心跳默认只读指令不落盘；状态变化或距上次落盘 >=60 秒才写 task。
+  // 插话送达不受影响（每次心跳都读独立指令 key 下发），判死阈值 3 分钟 >> 60 秒落盘间隔。
+  const beforeHeartbeat = {
+    status: task.status, stage: task.stage, heartbeatAt: task.heartbeatAt,
+    fetchedAt: task.fetchedAt, createdAt: task.createdAt,
+    pendingQuestion: task.pendingQuestion || null, pendingApproval: task.pendingApproval || null,
+  };
   task.heartbeatAt = Date.now();
   task.updatedAt = Date.now();
   if (body.stage || body.note || body.usage || body.todos || body.status) {
@@ -1590,16 +1608,20 @@ async function taskHeartbeatAction(request, store, taskId, url, body, rawBody) {
     await store.ackAgentCommands(task.id, body.ackCommandIds).catch(() => {});
   }
   // 迁移旧任务嵌在 task.commands 的指令到独立 key（兼容已派发旧任务）
+  let migratedLegacy = false;
   for (const legacy of Array.isArray(task.commands) ? task.commands : []) {
-    if (legacy && legacy.id) await store.putAgentCommand(task.id, legacy).catch(() => {});
+    if (legacy && legacy.id) { migratedLegacy = true; await store.putAgentCommand(task.id, legacy).catch(() => {}); }
   }
   task.commands = [];
   const commands = task.mode === 'agent' ? await store.deliverAgentCommands(task.id).catch(() => []) : [];
-  if (task.mode === 'agent') {
-    await store.saveAgentTask(task);
-    await syncAgentChatStatus(store, task);
-  } else {
-    await store.saveTask(task);
+  const persist = migratedLegacy || shouldPersistHeartbeat(beforeHeartbeat, task);
+  if (persist) {
+    if (task.mode === 'agent') {
+      await store.saveAgentTask(task, { index: false });
+      await syncAgentChatStatus(store, task);
+    } else {
+      await store.saveTask(task);
+    }
   }
   return json({
     ok: true,
@@ -1618,6 +1640,11 @@ async function taskProgressAction(request, store, taskId, url, body, rawBody) {
   if (TERMINAL_AGENT_STATUSES.includes(task.status)) {
     return json({ ok: true, ignored: true, pendingCommands: 0 });
   }
+  const beforeProgress = {
+    status: task.status, stage: task.stage, heartbeatAt: task.heartbeatAt,
+    fetchedAt: task.fetchedAt, createdAt: task.createdAt,
+    pendingQuestion: task.pendingQuestion || null, pendingApproval: task.pendingApproval || null,
+  };
   task.heartbeatAt = Date.now();
   task.updatedAt = Date.now();
   applyEventToTask(task, {
@@ -1631,8 +1658,11 @@ async function taskProgressAction(request, store, taskId, url, body, rawBody) {
     await store.ackAgentCommands(task.id, body.ackCommandIds).catch(() => {});
   }
   if (task.mode === 'agent') {
-    await store.saveAgentTask(task);
-    await syncAgentChatStatus(store, task);
+    // KV 写优化：与心跳同节流（状态变化或 60 秒间隔才落盘）
+    if (shouldPersistHeartbeat(beforeProgress, task)) {
+      await store.saveAgentTask(task, { index: false });
+      await syncAgentChatStatus(store, task);
+    }
   } else {
     await store.saveTask(task);
     await store.setChatStatus(task.projectId, {

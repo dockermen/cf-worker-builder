@@ -42,7 +42,9 @@ export function makeStore(kv) {
       return raw || null;
     },
 
-    /** 保存完整项目，并同步更新项目列表索引（按更新时间倒序） */
+    /** 保存完整项目，并同步更新项目列表索引（按更新时间倒序）。
+     *  KV 写优化：索引 meta（除 updatedAt 外）与顺序均未变时跳过列表写——
+     *  对话/Agent 任务中 saveProject 高频调用，列表每次都写是纯浪费（updatedAt 允许滞后）。 */
     async saveProject(project) {
       await kv.put(`project:${project.id}`, JSON.stringify(project));
 
@@ -59,10 +61,17 @@ export function makeStore(kv) {
         updatedAt: project.updatedAt || Date.now(),
       };
       const idx = list.findIndex((p) => p.id === project.id);
+      const prev = idx >= 0 ? list[idx] : null;
+      const { updatedAt: _a, ...metaRest } = meta;
+      const { updatedAt: _b, ...prevRest } = prev || {};
+      const metaChanged = !prev || JSON.stringify(metaRest) !== JSON.stringify(prevRest);
       if (idx >= 0) list[idx] = meta;
       else list.unshift(meta);
+      const orderBefore = list.map((p) => p.id).join(',');
       list.sort((a, b) => b.updatedAt - a.updatedAt);
-      await this.saveProjectList(list);
+      const orderChanged = list.map((p) => p.id).join(',') !== orderBefore;
+      if (metaChanged || orderChanged) await this.saveProjectList(list);
+      else _listCache = list;
     },
 
     async deleteProject(id) {
@@ -128,7 +137,7 @@ export function makeStore(kv) {
      * 保存 agent 任务并刷新索引。TTL：终态保留 7 天（供查看/续跑失败任务），
      * 进行中至少覆盖 token 过期时间 + 1 天（stalled 后仍可 resume）。
      */
-    async saveAgentTask(task) {
+    async saveAgentTask(task, opts = {}) {
       const terminal = ['done', 'failed', 'cancelled', 'stopped'].includes(task.status);
       let ttl = 7 * 24 * 3600;
       if (!terminal && task.tokenExpiresAt) {
@@ -136,7 +145,11 @@ export function makeStore(kv) {
         ttl = Math.min(ttl, 7 * 24 * 3600);
       }
       await this.saveTask(task, ttl);
-      await this.setAgentTaskIndex(task.projectId, task.id);
+      // KV 写优化：索引只在指向变化时写（创建/续跑新任务）。常规事件/心跳保存传
+      // { index: false } 直接跳过；默认读一次索引比对（读额度远高于写额度）。
+      if (opts.index === false) return;
+      const current = await this.getAgentTaskIndex(task.projectId).catch(() => null);
+      if (current !== task.id) await this.setAgentTaskIndex(task.projectId, task.id);
     },
 
 
@@ -189,17 +202,17 @@ export function makeStore(kv) {
       return next;
     },
 
-    /** heartbeat 下发：取未 ack/未过期指令并标记 delivered（不删除，ack 前可重发，core 按 id 去重） */
+    /** heartbeat 下发：取未 ack/未过期指令（ack 前可重发，core 按 id 去重）。
+     *  KV 写优化：delivered 状态不再落盘（每条指令省 1 写），仅在返回值上标注；
+     *  KV 中保持 queued 直到 acked/expired，可靠性不变（未 ack 仍会重发），
+     *  代价是公开视图在 ack 前显示 queued 而非 delivered，ack 通常数秒内到达。 */
     async deliverAgentCommands(taskId) {
       const all = await this.listAgentCommands(taskId);
       const pending = all.filter((c) => c.state === 'queued' || c.state === 'delivered');
       const now = Date.now();
       for (const cmd of pending) {
-        if (cmd.state !== 'delivered' || !cmd.deliveredAt) {
-          await this.updateAgentCommand(taskId, cmd.id, { state: 'delivered', deliveredAt: now });
-          cmd.state = 'delivered';
-          cmd.deliveredAt = now;
-        }
+        cmd.state = 'delivered';
+        cmd.deliveredAt = cmd.deliveredAt || now;
       }
       return pending;
     },
@@ -247,7 +260,8 @@ export function makeStore(kv) {
       const prev = health[executor] || {};
       const now = Date.now();
       const versionChanged = patch.runnerVersion && patch.runnerVersion !== prev.runnerVersion;
-      if (!versionChanged && prev.lastSeenAt && now - prev.lastSeenAt < 60_000 && !patch.lastTaskAt) return false;
+      // KV 写优化：健康度只是展示信息，5 分钟节流（lastTaskAt 不再强制写）
+      if (!versionChanged && prev.lastSeenAt && now - prev.lastSeenAt < 5 * 60_000) return false;
       health[executor] = {
         ...prev,
         ...(patch.runnerVersion ? { runnerVersion: String(patch.runnerVersion) } : {}),
@@ -266,9 +280,22 @@ export function makeStore(kv) {
     return raw || null;
   },
 
-  async setChatStatus(id, status) {
-    // TTL 10 分钟：runner 心跳每 2 分钟续期；若执行器挂掉，状态自动过期，前端不再无限显示「执行中」
+  async setChatStatus(id, status, opts = {}) {
+    // TTL 10 分钟：若执行器挂掉，状态自动过期，前端不再无限显示「执行中」
+    // KV 写优化：同 status/stage/taskId 且 60 秒内已写过则跳过（note/round 允许滞后，
+    // Agent 面板以 agent-task 为准；普通对话阶段变化会触发新写）。force 可绕过节流。
+    if (!opts.force) {
+      const prev = await this.getChatStatus(id).catch(() => null);
+      if (prev
+        && prev.status === status.status
+        && (prev.stage || '') === (status.stage || '')
+        && (prev.taskId || '') === (status.taskId || '')
+        && prev.updatedAt && Date.now() - prev.updatedAt < 60_000) {
+        return false;
+      }
+    }
     await kv.put(`chat_status:${id}`, JSON.stringify(status), { expirationTtl: 600 });
+    return true;
   },
 
   async clearChatStatus(id) {

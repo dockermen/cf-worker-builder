@@ -2,7 +2,7 @@
  * Agent V1 后端任务协议 v2 —— 纯逻辑层（无网络 / 无 KV 直接访问，便于单测）
  *
  * 契约（与 agent-core / agent-runner 对齐）：
- * - AGENT_CORE_VERSION = '1.1.0'，runner 任务 payload 含
+ * - AGENT_CORE_VERSION = '1.2.0'，runner 任务 payload 含
  *   mode:'agent', protocol:2, minRunnerVersion:'1.0.0',
  *   project:{id,name,workerName,code,files,repo}, userMessage, requirementCard,
  *   settings, cf, budget, permissions, checkpoint
@@ -11,7 +11,7 @@
  */
 
 export const AGENT_PROTOCOL = 2;
-export const AGENT_CORE_VERSION = '1.1.0';
+export const AGENT_CORE_VERSION = '1.2.0';
 export const MIN_RUNNER_VERSION = '1.0.0';
 
 /** 默认预算：40 步 / 30 分钟 / 25 万 token（设置可改；maxTokens=0 表示显式不限） */
@@ -30,6 +30,35 @@ export const STALLED_QUEUED_MS = 15 * 60 * 1000;
 export const MAX_STORED_EVENTS = 500;
 export const MAX_EVENT_BATCH = 100;
 export const MAX_CHECKPOINT_BYTES = 512 * 1024;
+
+// ============ KV 写节流（免费版 1000 写/日） ============
+// 心跳落盘间隔：stalled 阈值 3 分钟，60 秒落盘一次足够判死，中间心跳只读指令不写 KV。
+export const HEARTBEAT_PERSIST_MS = 60 * 1000;
+// 检查点落盘节流：20 秒内且步数推进 <3 的重复检查点跳过（runner 侧另有降频，终态强制写）。
+export const CHECKPOINT_PERSIST_MS = 20 * 1000;
+
+/**
+ * 心跳是否需要落盘：状态/阶段/待答复发生变化，或距上次落盘心跳已超间隔。
+ * usage/note/todos 的变化不触发落盘（事件通道负责持久化它们）。
+ */
+export function shouldPersistHeartbeat(before, after, now = Date.now()) {
+  if (!before || !after) return true;
+  if (before.status !== after.status || before.stage !== after.stage) return true;
+  const pendingKey = (t) => JSON.stringify([t.pendingQuestion || null, t.pendingApproval || null]);
+  if (pendingKey(before) !== pendingKey(after)) return true;
+  const last = before.heartbeatAt || before.fetchedAt || before.createdAt || 0;
+  return !last || now - last >= HEARTBEAT_PERSIST_MS;
+}
+
+/** 检查点是否需要落盘：首个、步数推进 >=3、距上次 >=20 秒，或任务处于等待/暂停态。 */
+export function shouldPersistCheckpoint(task, checkpoint, now = Date.now()) {
+  if (!task || !task.checkpoint || !task.checkpointAt) return true;
+  if (['waiting_input', 'waiting_approval', 'paused', 'cancelling'].includes(task.status)) return true;
+  const prevStep = Number(task.checkpoint.step) || 0;
+  const nextStep = Number(checkpoint && checkpoint.step) || 0;
+  if (nextStep - prevStep >= 3) return true;
+  return now - task.checkpointAt >= CHECKPOINT_PERSIST_MS;
+}
 
 // ============ 版本比较 ============
 

@@ -15,7 +15,7 @@ import { fileURLToPath } from 'node:url';
 const TASK_ID = process.env.TASK_ID || '';
 const TASK_TOKEN = process.env.TASK_TOKEN || '';
 const BASE_URL = String(process.env.BUILDER_BASE_URL || '').replace(/\/+$/, '');
-const RUNNER_VERSION = '1.1.0';
+const RUNNER_VERSION = '1.2.0';
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const log = (...a) => console.log(`[runner ${TASK_ID.slice(0, 8)}]`, ...a);
 
@@ -138,13 +138,19 @@ async function runAgentMode(task) {
     }
     if (event && (event.summary || event.note)) latestNote = String(event.summary || event.note).slice(0, 200);
     eventBuffer.push(event);
-    if (eventBuffer.length >= 20) flushEvents().catch(() => {});
-    else if (!flushTimer) flushTimer = setTimeout(() => { flushTimer = null; flushEvents().catch(() => {}); }, 3000);
+    // KV 写优化：事件合并窗口 3s→10s（每批构建器只写一次 task）；
+    // 指令采纳/暂停/提问/审批/终态等重要事件立即上报，不等窗口。
+    const IMPORTANT = ['steer', 'command_ack', 'pause', 'resume', 'cancel', 'cancelled',
+      'question', 'waiting_input', 'approval', 'waiting_approval', 'done', 'error', 'budget'];
+    if (eventBuffer.length >= 20 || IMPORTANT.includes(String(event && event.type || ''))) flushEvents().catch(() => {});
+    else if (!flushTimer) flushTimer = setTimeout(() => { flushTimer = null; flushEvents().catch(() => {}); }, 10000);
   };
 
   let pendingCommands = [];
   const pendingCommandIds = new Set();
+  let lastHeartbeatAt = 0;
   const heartbeat = async () => {
+    lastHeartbeatAt = Date.now();
     try {
       const ackSnapshot = [...new Set(ackCommandIds)];
       const r = await postJson(`/api/tasks/${TASK_ID}/heartbeat`, {
@@ -191,15 +197,44 @@ async function runAgentMode(task) {
     return { url, tests };
   };
 
+  // KV 写优化：检查点上报节流（45 秒窗内只保留最新，尾随补发；结果回传前强制补发）
+  let pendingCheckpoint = null;
+  let lastCheckpointPostAt = 0;
+  let checkpointTimer = null;
+  const postCheckpoint = async () => {
+    if (!pendingCheckpoint) return;
+    const cp = pendingCheckpoint; pendingCheckpoint = null;
+    lastCheckpointPostAt = Date.now();
+    try { await postJson(`/api/tasks/${TASK_ID}/checkpoint`, { checkpoint: cp }, 2); } catch { /* ignore */ }
+  };
+  const onCheckpoint = async (cp) => {
+    pendingCheckpoint = cp;
+    const wait = 45000 - (Date.now() - lastCheckpointPostAt);
+    if (wait <= 0) { await postCheckpoint(); return; }
+    if (!checkpointTimer) {
+      checkpointTimer = setTimeout(() => { checkpointTimer = null; postCheckpoint().catch(() => {}); }, wait);
+      checkpointTimer.unref?.();
+    }
+  };
+
   try {
     const result = await core.runAgent(task, {
       workspaceDir,
       fetchImpl: routedFetch,
       onEvent,
-      onCheckpoint: async (cp) => { try { await postJson(`/api/tasks/${TASK_ID}/checkpoint`, { checkpoint: cp }, 2); } catch { /* ignore */ } },
-      pollCommands: async () => { await heartbeat(); const c = pendingCommands; pendingCommands = []; for (const cmd of c) if (cmd && cmd.id) pendingCommandIds.delete(cmd.id); return c; },
+      onCheckpoint,
+      // 指令轮询节流：8 秒内已心跳过则只取本地队列（15 秒定时心跳负责收集新指令，
+      // 插话最迟一个心跳周期内送达）；等待答复时 core 高频轮询也不会放大请求。
+      pollCommands: async () => {
+        if (Date.now() - lastHeartbeatAt >= 8000) await heartbeat();
+        const c = pendingCommands; pendingCommands = [];
+        for (const cmd of c) if (cmd && cmd.id) pendingCommandIds.delete(cmd.id);
+        return c;
+      },
       previewDeploy: task.cf && task.cf.token ? previewDeploy : undefined,
     });
+    if (checkpointTimer) { clearTimeout(checkpointTimer); checkpointTimer = null; }
+    await postCheckpoint();
     await flushEvents();
     await postJson(`/api/tasks/${TASK_ID}/result`, {
       reply: result.reply || '',

@@ -24,7 +24,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 
-export const AGENT_CORE_VERSION = '1.1.0';
+export const AGENT_CORE_VERSION = '1.2.0';
 
 const IGNORE_DIRS = new Set(['.git', 'node_modules', '.agent-home', '.wrangler']);
 const MAX_SNAPSHOT_FILE = 256 * 1024;
@@ -1615,8 +1615,14 @@ async function buildChangedFiles(state) {
   return out;
 }
 
-async function saveCheckpoint(state) {
+async function saveCheckpoint(state, force = false) {
   if (typeof state.deps.onCheckpoint !== 'function') return;
+  // KV 写优化：检查点降频——步数推进 <3 且距上次 <60 秒跳过；
+  // 暂停/等待用户/停机/完成等关键节点 force 写，保证续跑信息不丢。
+  const now = state.nowFn();
+  if (!force && state.lastCheckpointAt
+    && state.step - (state.lastCheckpointStep || 0) < 3
+    && now - state.lastCheckpointAt < 60_000) return;
   try {
     const cp = {
       step: state.step,
@@ -1629,6 +1635,8 @@ async function saveCheckpoint(state) {
       ...(state.previewUrl ? { previewUrl: state.previewUrl } : {}),
     };
     await state.deps.onCheckpoint(cp);
+    state.lastCheckpointAt = now;
+    state.lastCheckpointStep = state.step;
   } catch (e) {
     await state.emit('error', `检查点保存失败：${redact(String(e.message || e), state.secrets).slice(0, 200)}`, {});
   }
@@ -1716,6 +1724,7 @@ async function pollCommandsOnce(state) {
 
 async function waitWhilePaused(state) {
   if (!state.paused) return;
+  await saveCheckpoint(state, true);
   const started = state.nowFn();
   try {
     while (state.paused) {
@@ -1739,6 +1748,7 @@ async function waitForUserCommand(state, kind, id) {
   let idx = matchIndex();
   if (idx >= 0) return state.pendingAnswers.splice(idx, 1)[0];
   if (typeof state.deps.pollCommands !== 'function') return { unavailable: true };
+  await saveCheckpoint(state, true);
   const started = state.nowFn();
   try {
     for (;;) {
@@ -1964,7 +1974,7 @@ export async function runAgent(task, deps = {}) {
     await state.emit('plan', checkpoint ? `续跑任务（上次 ${state.step} 步，协议 ${state.protocol}）` : `任务开始（协议 ${state.protocol}，预算 ${budget.maxSteps} 步 / ${Math.round(budget.maxMs / 60000)} 分钟${budget.maxTokens ? ` / ${budget.maxTokens} token` : ''}）`, {
       todos: state.todos, protocol: state.protocol, budget, resumed: Boolean(checkpoint),
     });
-    await saveCheckpoint(state);
+    await saveCheckpoint(state, true);
 
     let parseFailStreak = 0;
     let emptyStreak = 0;
@@ -2002,7 +2012,7 @@ export async function runAgent(task, deps = {}) {
 
       state.tokensUsed += response.usageTokens || 0;
       if (budget.maxTokens > 0 && state.tokensUsed > budget.maxTokens) {
-        await saveCheckpoint(state);
+        await saveCheckpoint(state, true);
         throw new StopRun('budget_tokens', `token 预算超限（已用 ${state.tokensUsed} / 上限 ${budget.maxTokens}），停机；本步工具调用未执行`);
       }
 
@@ -2154,7 +2164,7 @@ export async function runAgent(task, deps = {}) {
   } catch (e) {
     await state.emit('error', `结果汇总部分失败：${redact(String(e.message || e), state.secrets).slice(0, 200)}`, {});
   }
-  await saveCheckpoint(state);
+  await saveCheckpoint(state, true);
 
   const result = {
     ok,
